@@ -1,0 +1,5 @@
+# Aliases for the ~/.bashrc file
+alias spartan_stereo='ros2 launch spartan_depth_cam stereo.launch.py'
+alias build_ros2_ws='cd ~/ros2_ws && colcon build --symlink-install && . install/setup.bash'
+# Add your bringup launch here once you decide the entry point, e.g.:
+# alias spartan_bringup='ros2 launch spartan_bringup <your_launch>.launch.py'

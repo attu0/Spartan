@@ -1,0 +1,15 @@
+.git
+**/build/
+**/install/
+**/log/
+**/__pycache__/
+**/*.pyc
+**/.venv/
+*.bag
+*.db3
+*.mcap
+resources
+assets
+test
+sketch
+mega_code

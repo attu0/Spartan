@@ -1,0 +1,27 @@
+services:
+  spartan:
+    container_name: spartan
+    image: spartan:latest
+
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        WITH_SIM: "0"
+
+    ipc: host
+    network_mode: host
+    privileged: true
+    restart: unless-stopped
+
+    volumes:
+      - ${HOME}/spartan/shared/ros2:/root/shared/ros2
+      - /dev:/dev
+      # Optional: live-edit the ROS packages from the host (then run build_ros2_ws).
+      # Adjust the host path to wherever the repo is on the UNO Q.
+      # - ${HOME}/Spartan/python/src/spartan:/root/ros2_ws/src/spartan
+
+    command:
+      - tail
+      - -f
+      - /dev/null
