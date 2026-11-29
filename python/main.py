@@ -1,13 +1,21 @@
 import threading
 import time
-import random
+import base64
 import datetime
+import os
 
 import psutil
 
 from arduino.app_utils import App
 from arduino.app_bricks.web_ui import WebUI
 from arduino.app_bricks.dbstorage_tsstore import TimeSeriesStore
+
+from leaf_model import classify
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
 # Bridge talks to the sketch on the MCU. If it is missing or the sketch does not
 # provide these functions yet, calls are logged and skipped instead of crashing.
@@ -27,7 +35,7 @@ state = {
     "linear": 0.0,        # -1..1, + forward
     "angular": 0.0,       # -1..1, + left
     "last_cmd": 0.0,
-    "arm": [90, 115, 75], # base, shoulder, elbow (deg)
+    "arm": [90, 115, 75],  # base, shoulder, elbow (deg)
     "spraying": False,
 }
 lock = threading.Lock()
@@ -147,59 +155,43 @@ def spray_for(ms):
 
 
 # ---------------- Leaf inference ----------------
-CLASSES = {
-    "early_blight":   {"title": "Early Blight",    "spray_ms": 2500},
-    "powdery_mildew": {"title": "Powdery Mildew",  "spray_ms": 2200},
-    "healthy":        {"title": "Healthy Leaf",    "spray_ms": 0},
-}
-_demo_idx = 0
+CAMERA_INDEX = int(os.environ.get("LEAF_CAMERA_INDEX", "0"))
 
 
-def run_inference(source, image_b64, sample_hint=None):
-    """
-    TODO: replace with the real CNN.
-      source      : "arm_camera" | "upload"
-      image_b64   : data-URL JPEG (224x224) for "upload", None for "arm_camera"
-                    (grab the frame from the board camera yourself in that case)
-      sample_hint : the Blight/Mildew/Healthy button selected in the UI. Demo only:
-                    the stub honours it, a real model must ignore it.
-    Return probabilities in this order: early blight, late blight, powdery mildew, healthy.
-    This stub cycles through demo results so the whole pipeline can be tested.
-    """
-    global _demo_idx
-    if sample_hint in CLASSES:
-        key = sample_hint
-    else:
-        key = list(CLASSES)[_demo_idx % len(CLASSES)]
-        _demo_idx += 1
-    top = round(random.uniform(90, 98), 1)
-    rest = round(100 - top, 1)
-    probs = {"eb": 0.0, "lb": 0.0, "pm": 0.0, "hl": 0.0}
-    top_key = {"early_blight": "eb", "powdery_mildew": "pm", "healthy": "hl"}[key]
-    others = [k for k in probs if k != top_key]
-    split = [round(rest * w, 1) for w in (0.5, 0.3, 0.2)]
-    probs[top_key] = top
-    for k, v in zip(others, split):
-        probs[k] = v
-    time.sleep(0.8)   # fake model latency
-    return key, top, probs
+def grab_camera_b64():
+    """Grab one frame from a USB camera on the board (used when the browser sent no image)."""
+    if cv2 is None:
+        log("CNN: OpenCV not installed, cannot use board camera")
+        return None
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+    try:
+        ok = False
+        for _ in range(5):          # let auto-exposure settle
+            ok, frame = cap.read()
+        if not ok:
+            log("CNN: could not read camera")
+            return None
+        ok, buf = cv2.imencode(".jpg", frame)
+        return base64.b64encode(buf.tobytes()).decode() if ok else None
+    finally:
+        cap.release()
 
 
 def on_cnn_predict(sid, data):
     def work():
-        key, conf, probs = run_inference(
-            data.get("source", "arm_camera"), data.get("image"), data.get("sample"))
-        info = CLASSES[key]
-        web_ui.send_message("cnn_result", {
-            "sample": key,
-            "title": info["title"],
-            "conf": conf,
-            "probs": probs,
-            "sprayMs": info["spray_ms"],
-        })
-        log(f"CNN: {info['title']} {conf}%")
-        if info["spray_ms"] > 0:
-            spray_for(info["spray_ms"])
+        try:
+            img = data.get("image") or grab_camera_b64()
+            if not img:
+                log("CNN: no image to analyse")
+                return
+            res = classify(img)
+        except Exception as e:
+            log(f"CNN failed: {e}")
+            return
+        web_ui.send_message("cnn_result", res)
+        log(f"CNN: {res['title']} {res['conf']}%")
+        if res["sprayMs"] > 0:
+            spray_for(res["sprayMs"])
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -262,7 +254,8 @@ def telemetry_loop():
     while True:
         with lock:
             # Safety: stop if the browser stops sending commands
-            if (state["linear"] or state["angular"]) and time.time() - state["last_cmd"] > WATCHDOG_S:
+            if (state["linear"] or state["angular"]) and time.time() - \
+                    state["last_cmd"] > WATCHDOG_S:
                 stop_motors()
                 log("Watchdog: no commands, motors stopped")
             left, right = wheel_speeds(state["linear"], state["angular"])
