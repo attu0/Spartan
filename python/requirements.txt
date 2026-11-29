@@ -2,4 +2,3 @@ ai-edge-litert
 numpy
 pillow
 psutil
-opencv-python-headless
