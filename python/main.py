@@ -15,6 +15,7 @@ from arduino.app_bricks.web_ui import WebUI
 from arduino.app_bricks.dbstorage_tsstore import TimeSeriesStore
 
 from leaf_model import classify
+from vision_detector import VisionController
 
 try:
     import cv2
@@ -35,6 +36,7 @@ db = TimeSeriesStore()
 
 WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
 FEED_PORT = int(os.environ.get("FEED_PORT", "8081"))
+DETECT_PORT = int(os.environ.get("DETECT_PORT", "8082"))
 
 state = {
     "linear": 0.0,        # -1..1, + forward
@@ -183,8 +185,24 @@ def on_cnn_predict(sid, data):
     threading.Thread(target=work, daemon=True).start()
 
 
+vision = VisionController(
+    feed_port=FEED_PORT,
+    detect_port=DETECT_PORT,
+    camera_index=CAMERA_INDEX,
+    log_fn=log,
+)
+vision.start_server()
+
+
+def on_vision_mode(sid, data):
+    mode = str(data.get("mode", "off"))
+    target = str(data.get("target", "all"))
+    res = vision.set_mode(mode, target)
+    log(f"Vision mode -> {res['mode']}" + (f" ({res['target']})" if res["mode"] == "yolo" else ""))
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
-                 ("cnn_predict", on_cnn_predict)]:
+                 ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 
 

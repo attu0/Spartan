@@ -164,13 +164,22 @@
 
         <div class="cam-toolbar">
           <div class="cam-actions-left">
-            <button class="btn-secondary" id="liveFeedBtn" title="Show the live RGB stereo camera feed">📹 Live Feed</button>
-            <button class="btn-secondary" id="depthFeedBtn" title="Show the live stereo depth estimation feed">🌊 Depth Feed</button>
+            <button class="btn-secondary" id="liveFeedBtn" title="Show the live RGB stereo camera feed">📹 Live</button>
+            <button class="btn-secondary" id="depthFeedBtn" title="Show the live stereo depth estimation feed">🌊 Depth</button>
+            <button class="btn-secondary" id="faceDetBtn" title="MediaPipe Face Detection on live camera feed">👤 Face</button>
+            <button class="btn-secondary" id="yoloDetBtn" title="YOLO Object Detection on live camera feed">🎯 YOLO</button>
             <label class="btn-secondary" style="cursor:pointer;">
               Upload<input type="file" id="leafUpload" accept="image/*" style="display:none;" />
             </label>
           </div>
           <button class="btn-primary" id="scanLeafBtn">Scan Leaf (CNN)</button>
+        </div>
+
+        <div class="yolo-filter-bar" id="yoloFilterBar" hidden>
+          <span class="yolo-filter-lbl">COCO:</span>
+          <button class="yolo-opt active" data-yolo-target="all">All</button>
+          <button class="yolo-opt" data-yolo-target="potted plant">potted plant</button>
+          <button class="yolo-opt" data-yolo-target="bottle">bottle</button>
         </div>
 
         <div class="viewport-box vp-leaf">

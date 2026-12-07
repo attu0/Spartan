@@ -1,4 +1,6 @@
 ai-edge-litert
+mediapipe
 numpy
+onnxruntime
 pillow
 psutil

@@ -638,6 +638,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 6px;
       flex-shrink: 0;
     }
@@ -645,7 +646,44 @@
     .cam-actions-left {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .yolo-filter-bar {
+      display: flex;
+      align-items: center;
       gap: 5px;
+      background: var(--bg-panel-sub);
+      border: 1px solid var(--border-color);
+      border-radius: 5px;
+      padding: 4px 8px;
+      flex-shrink: 0;
+    }
+    .yolo-filter-bar[hidden] { display: none !important; }
+    .yolo-filter-lbl {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-right: 2px;
+    }
+    .yolo-opt {
+      background: var(--bg-brick);
+      border: 1px solid var(--border-color);
+      color: var(--text-secondary);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .yolo-opt.active, .yolo-opt:hover {
+      border-color: var(--arduino-teal);
+      color: var(--arduino-teal-bright);
+      background: var(--arduino-teal-dim);
     }
 
     .pipeline-steps {
@@ -1002,7 +1040,7 @@
       padding: 8px; text-align: center; font-family: 'IBM Plex Mono', monospace; font-size: 11px;
       color: #E2E8F0; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.6);
     }
-    #liveFeedBtn.active, #depthFeedBtn.active { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); background: var(--arduino-teal-dim); }
+    #liveFeedBtn.active, #depthFeedBtn.active, #faceDetBtn.active, #yoloDetBtn.active { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); background: var(--arduino-teal-dim); }
     .vp-depth-overlay { top: auto; bottom: 7px; }
     .cnn-grid { grid-template-columns: 96px 1fr; gap: 12px; align-items: center; }
     .report-actions-col {

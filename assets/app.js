@@ -403,17 +403,24 @@
 
     // ==================== PANEL 3: CAMERA (LIVE FEED, DEPTH ESTIMATION & CNN) ====================
     const FEED_PORT = 8081;
+    const DETECT_PORT = 8082;
     const FEED_BASE = window.FEED_BASE || `http://${location.hostname}:${FEED_PORT}`;
+    const DETECT_BASE = window.DETECT_BASE || `http://${location.hostname}:${DETECT_PORT}`;
     const feedImg = document.getElementById('liveFeedImg');
     const feedStatus = document.getElementById('feedStatus');
     const feedBtn = document.getElementById('liveFeedBtn');
     const depthBtn = document.getElementById('depthFeedBtn');
+    const faceBtn = document.getElementById('faceDetBtn');
+    const yoloBtn = document.getElementById('yoloDetBtn');
+    const yoloFilterBar = document.getElementById('yoloFilterBar');
     const leafCanvasEl = document.getElementById('leafCanvas');
     const camModeTxt = document.getElementById('camModeTxt');
 
-    let feedMode = 'off'; // 'off' | 'live' | 'depth'
+    let feedMode = 'off'; // 'off' | 'live' | 'depth' | 'face' | 'yolo'
+    let yoloTarget = 'all'; // 'all' | 'potted plant' | 'bottle'
     let feedRetry = null;
     let depthStatsTimer = null;
+    let detectStatsTimer = null;
     let depthStats = { center_m: null, min_m: null, mean_m: null };
 
     function showFeedStatus(txt) { feedStatus.textContent = txt; feedStatus.hidden = !txt; }
@@ -453,8 +460,51 @@
       if (depthStatsTimer) { clearInterval(depthStatsTimer); depthStatsTimer = null; }
     }
 
+    async function pollDetectStats() {
+      if (feedMode !== 'face' && feedMode !== 'yolo') return;
+      if (isSimMode && !isConnected) {
+        const lbl = feedMode === 'face' ? 'face' : (yoloTarget === 'all' ? 'potted plant, bottle' : yoloTarget);
+        document.getElementById('depthCenterTxt').textContent = `DET: ${lbl}`;
+        document.getElementById('depthMinTxt').textContent = `SIM ~18 ms`;
+        return;
+      }
+      try {
+        const r = await fetch(`${DETECT_BASE}/detect_stats.json`, { cache: 'no-store' });
+        if (r.ok) {
+          const d = await r.json();
+          if (d.error) {
+            showFeedStatus(d.error);
+          } else {
+            const lbl = (d.labels && d.labels.length) ? d.labels.slice(0, 2).join(', ') : 'none';
+            document.getElementById('depthCenterTxt').textContent = `DET (${d.count || 0}): ${lbl}`;
+            document.getElementById('depthMinTxt').textContent = `${Math.round(d.ms || 0)} ms`;
+          }
+        }
+      } catch (e) { /* detect server offline */ }
+    }
+
+    function startDetectPolling() {
+      if (detectStatsTimer) return;
+      pollDetectStats();
+      detectStatsTimer = setInterval(pollDetectStats, 350);
+    }
+
+    function stopDetectPolling() {
+      if (detectStatsTimer) { clearInterval(detectStatsTimer); detectStatsTimer = null; }
+    }
+
+    function sendVisionMode(mode) {
+      const vMode = (mode === 'face' || mode === 'yolo') ? mode : 'off';
+      if (isConnected) socket.emit('vision_mode', { mode: vMode, target: yoloTarget });
+    }
+
     function startStream(mode) {
       clearTimeout(feedRetry);
+      if (mode === 'face' || mode === 'yolo') {
+        showFeedStatus(mode === 'face' ? 'Starting MediaPipe Face…' : `Starting YOLO (${yoloTarget})…`);
+        feedImg.src = `${DETECT_BASE}/detect.mjpg?t=${Date.now()}`;
+        return;
+      }
       const ep = mode === 'depth' ? 'depth.mjpg' : 'stream.mjpg';
       showFeedStatus(mode === 'depth' ? 'Connecting to depth stream…' : 'Connecting to camera…');
       feedImg.src = `${FEED_BASE}/${ep}?t=${Date.now()}`;
@@ -466,10 +516,17 @@
 
       feedBtn.classList.toggle('active', mode === 'live');
       depthBtn.classList.toggle('active', mode === 'depth');
-      feedBtn.textContent = mode === 'live' ? '⏹ Stop Live' : '📹 Live Feed';
-      depthBtn.textContent = mode === 'depth' ? '⏹ Stop Depth' : '🌊 Depth Feed';
+      faceBtn.classList.toggle('active', mode === 'face');
+      yoloBtn.classList.toggle('active', mode === 'yolo');
 
+      feedBtn.textContent = mode === 'live' ? '⏹ Live' : '📹 Live';
+      depthBtn.textContent = mode === 'depth' ? '⏹ Depth' : '🌊 Depth';
+      faceBtn.textContent = mode === 'face' ? '⏹ Face' : '👤 Face';
+      yoloBtn.textContent = mode === 'yolo' ? '⏹ YOLO' : '🎯 YOLO';
+
+      yoloFilterBar.hidden = (mode !== 'yolo');
       clearTimeout(feedRetry);
+      sendVisionMode(mode);
 
       if (mode === 'off') {
         leafCanvasEl.hidden = false;
@@ -477,6 +534,8 @@
         feedImg.removeAttribute('src');
         showFeedStatus('');
         stopDepthPolling();
+        stopDetectPolling();
+        updateDepthUI(null);
         camModeTxt.textContent = 'QRB2210 Vision';
         logSerial('Camera feed: OFF');
         return;
@@ -484,22 +543,30 @@
 
       uploadedLeafImg = null;
       detectedBBox = null;
-      startDepthPolling();
+
+      if (mode === 'face' || mode === 'yolo') {
+        stopDepthPolling();
+        startDetectPolling();
+      } else {
+        stopDetectPolling();
+        startDepthPolling();
+      }
 
       if (isSimMode && !isConnected) {
-        // Offline Sim Mode: render synthetic RGB / depth map directly on leafCanvas
         leafCanvasEl.hidden = false;
         feedImg.hidden = true;
         feedImg.removeAttribute('src');
         showFeedStatus('');
-        camModeTxt.textContent = mode === 'depth' ? 'Sim Stereo Depth' : 'Sim RGB Feed';
-        logSerial(mode === 'depth' ? 'Depth feed: ON (Sim Mode)' : 'Live feed: ON (Sim Mode)');
+        const labels = { live: 'Sim RGB Feed', depth: 'Sim Stereo Depth', face: 'Sim MediaPipe Face', yolo: `Sim YOLO (${yoloTarget})` };
+        camModeTxt.textContent = labels[mode] || 'Sim Vision';
+        logSerial(`${labels[mode]}: ON`);
       } else {
         leafCanvasEl.hidden = true;
         feedImg.hidden = false;
-        camModeTxt.textContent = mode === 'depth' ? 'Stereo Depth Feed' : 'Live RGB Feed';
+        const labels = { live: 'Live RGB Feed', depth: 'Stereo Depth Feed', face: 'MediaPipe Face', yolo: `YOLO (${yoloTarget})` };
+        camModeTxt.textContent = labels[mode] || 'Vision';
         startStream(mode);
-        logSerial(mode === 'depth' ? 'Depth feed: ON' : 'Live feed: ON');
+        logSerial(`${labels[mode]}: ON`);
       }
     }
 
@@ -512,18 +579,42 @@
         showFeedStatus('');
         return;
       }
-      showFeedStatus('No signal — is spartan_stereo / mjpeg_server running?');
+      showFeedStatus(
+        (feedMode === 'face' || feedMode === 'yolo')
+          ? 'Waiting for vision detector stream…'
+          : 'No signal — is spartan_stereo / mjpeg_server running?'
+      );
       feedRetry = setTimeout(() => { if (feedMode !== 'off') startStream(feedMode); }, 3000);
     });
 
     feedBtn.addEventListener('click', () => setFeedMode('live'));
     depthBtn.addEventListener('click', () => setFeedMode('depth'));
+    faceBtn.addEventListener('click', () => setFeedMode('face'));
+    yoloBtn.addEventListener('click', () => setFeedMode('yolo'));
+
+    document.querySelectorAll('[data-yolo-target]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        yoloTarget = btn.dataset.yoloTarget;
+        document.querySelectorAll('[data-yolo-target]').forEach(b => b.classList.toggle('active', b === btn));
+        if (feedMode === 'yolo') {
+          camModeTxt.textContent = (isSimMode && !isConnected) ? `Sim YOLO (${yoloTarget})` : `YOLO (${yoloTarget})`;
+          sendVisionMode('yolo');
+          logSerial(`YOLO COCO target -> ${yoloTarget}`);
+        }
+      });
+    });
 
     // Save CPU/bandwidth on the board while the tab is hidden
     document.addEventListener('visibilitychange', () => {
       if (feedMode === 'off' || (isSimMode && !isConnected)) return;
-      if (document.hidden) { clearTimeout(feedRetry); feedImg.removeAttribute('src'); }
-      else startStream(feedMode);
+      if (document.hidden) {
+        clearTimeout(feedRetry);
+        feedImg.removeAttribute('src');
+        if (feedMode === 'face' || feedMode === 'yolo') sendVisionMode('off');
+      } else {
+        if (feedMode === 'face' || feedMode === 'yolo') sendVisionMode(feedMode);
+        startStream(feedMode);
+      }
     });
 
     document.getElementById('leafUpload').addEventListener('change', (e) => {
@@ -700,7 +791,7 @@
         lastScanSource = source;
         socket.emit('cnn_predict', { source, sample: null, image });
       } else {
-        if (feedMode === 'depth') setFeedMode('off');
+        if (feedMode === 'depth' || feedMode === 'face' || feedMode === 'yolo') setFeedMode('off');
         startDepthPolling();
         lastScanSource = uploadedLeafImg ? 'upload' : 'sim';
         currentLeafSample = SIM_ORDER[simIdx++ % SIM_ORDER.length];
@@ -977,13 +1068,53 @@
       lCtx.stroke();
     }
 
+    function drawSimulatedDetections(W, H) {
+      const t = Date.now() / 1000;
+      lCtx.fillStyle = '#0B131B';
+      lCtx.fillRect(0, 0, W, H);
+      lCtx.strokeStyle = 'rgba(148,163,184,0.35)';
+      lCtx.lineWidth = 1;
+      lCtx.beginPath();
+      lCtx.moveTo(W / 2 - 12, H / 2); lCtx.lineTo(W / 2 + 12, H / 2);
+      lCtx.moveTo(W / 2, H / 2 - 12); lCtx.lineTo(W / 2, H / 2 + 12);
+      lCtx.stroke();
+
+      const boxes = [];
+      if (feedMode === 'face') {
+        const dx = Math.sin(t * 1.1) * 28;
+        boxes.push({ x: W / 2 - 38 + dx, y: 34, w: 76, h: 88, label: 'face 94%', color: '#10B981' });
+      } else {
+        if (yoloTarget === 'all' || yoloTarget === 'potted plant') {
+          boxes.push({ x: 58 + Math.sin(t) * 10, y: 36, w: 112, h: 102, label: 'potted plant 89%', color: '#10B981' });
+        }
+        if (yoloTarget === 'all' || yoloTarget === 'bottle') {
+          boxes.push({ x: 255 + Math.cos(t * 0.9) * 10, y: 42, w: 66, h: 98, label: 'bottle 86%', color: '#38BDF8' });
+        }
+      }
+
+      boxes.forEach(b => {
+        lCtx.strokeStyle = b.color;
+        lCtx.lineWidth = 2;
+        lCtx.strokeRect(b.x, b.y, b.w, b.h);
+        lCtx.fillStyle = b.color;
+        lCtx.font = 'bold 10.5px "IBM Plex Mono", monospace';
+        lCtx.fillText(b.label, b.x + 2, b.y - 5);
+      });
+    }
+
     function drawLeafCanvas() {
       const W = leafCanvas.width, H = leafCanvas.height;
       lCtx.clearRect(0, 0, W, H);
 
-      if (feedMode === 'depth' && isSimMode && !isConnected) {
-        drawSimulatedDepthMap(W, H);
-        return;
+      if (isSimMode && !isConnected) {
+        if (feedMode === 'depth') {
+          drawSimulatedDepthMap(W, H);
+          return;
+        }
+        if (feedMode === 'face' || feedMode === 'yolo') {
+          drawSimulatedDetections(W, H);
+          return;
+        }
       }
 
       if (uploadedLeafImg) {
