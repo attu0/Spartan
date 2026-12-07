@@ -2,8 +2,10 @@ import threading
 import time
 import base64
 import datetime
+import json
 import math
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import psutil
 
@@ -15,8 +17,10 @@ from leaf_model import classify
 
 try:
     import cv2
+    import numpy as np
 except Exception:
     cv2 = None
+    np = None
 
 # Bridge talks to the sketch on the MCU. If it is missing or the sketch does not
 # provide these functions yet, calls are logged and skipped instead of crashing.
@@ -28,16 +32,15 @@ except Exception:
 web_ui = WebUI()
 db = TimeSeriesStore()
 
-WATCHDOG_S = 0.5          # stop rover if no "drive" for this long
-SPRAY_MAX_LINEAR = 0.05   # only spray while (almost) stationary
-MAX_SPRAY_MS = 5000
+WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
+FEED_PORT = int(os.environ.get("FEED_PORT", "8081"))
 
 state = {
     "linear": 0.0,        # -1..1, + forward
     "angular": 0.0,       # -1..1, + left
     "last_cmd": 0.0,
-    "arm": [90, 115, 75],  # base, shoulder, elbow (deg)
-    "spraying": False,
+    "arm_dir": [0, 0, 0], # open-loop direction (-1, 0, 1): base, shoulder, end_effector
+    "last_arm_cmd": 0.0,
 }
 lock = threading.Lock()
 
@@ -92,6 +95,13 @@ def stop_motors():
     mcu("stop_motor_y")
 
 
+def stop_arm():
+    state["arm_dir"] = [0, 0, 0]
+    mcu("stop_joint_base")
+    mcu("stop_joint_za")
+    mcu("set_end_effector_dir", 0)
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
@@ -104,62 +114,32 @@ def on_drive(sid, data):
 def on_estop(sid, data):
     with lock:
         stop_motors()
+        stop_arm()
         mcu("stop_all")
-    set_pump(False)
     log("E-STOP")
 
 
-def on_arm(sid, data):
-    joints = data.get("joints", [])
-    if len(joints) != 3:
-        return
-    base, shoulder, elbow = (int(j) for j in joints)
-    # Clamp to the same limits the UI sliders use
-    base = max(0, min(180, base))
-    shoulder = max(25, min(160, shoulder))
-    elbow = max(20, min(160, elbow))
-    prev_shoulder = state["arm"][1]
-    state["arm"] = [base, shoulder, elbow]
+def on_arm_dir(sid, data):
+    """Open-loop direction control (-1, 0, 1) for Base, Shoulder, End Effector."""
+    dir_b = _dir_from_val(float(data.get("base", 0)))
+    dir_s = _dir_from_val(float(data.get("shoulder", 0)))
+    dir_e = _dir_from_val(float(data.get("endEffector", 0)))
 
-    delta_s = shoulder - prev_shoulder
-    if delta_s > 0:
-        mcu("set_joint_za", 1)
-    elif delta_s < 0:
-        mcu("set_joint_za", -1)
+    with lock:
+        state["arm_dir"] = [dir_b, dir_s, dir_e]
+        state["last_arm_cmd"] = time.time()
+
+    if dir_b != 0:
+        mcu("set_joint_base", dir_b)
+    else:
+        mcu("stop_joint_base")
+
+    if dir_s != 0:
+        mcu("set_joint_za", dir_s)
     else:
         mcu("stop_joint_za")
 
-    mcu("set_servo_angle", elbow)
-
-
-def set_pump(on):
-    state["spraying"] = on
-    if on:
-        log("Pump state ON (no MCU pump bridge handler registered)")
-
-
-def spray_for(ms):
-    ms = min(int(ms), MAX_SPRAY_MS)
-    if ms <= 0:
-        return
-    if abs(state["linear"]) > SPRAY_MAX_LINEAR:
-        log("Spray skipped: rover is moving")
-        return
-
-    def run():
-        set_pump(True)
-        log(f"Pump ON for {ms} ms")
-        t_end = time.time() + ms / 1000
-        while time.time() < t_end:
-            if not state["spraying"]:           # cancelled by E-STOP
-                return
-            if abs(state["linear"]) > SPRAY_MAX_LINEAR:
-                log("Pump OFF: rover started moving")
-                break
-            time.sleep(0.05)
-        set_pump(False)
-
-    threading.Thread(target=run, daemon=True).start()
+    mcu("set_end_effector_dir", dir_e)
 
 
 # ---------------- Leaf inference ----------------
@@ -198,15 +178,157 @@ def on_cnn_predict(sid, data):
             return
         web_ui.send_message("cnn_result", res)
         log(f"CNN: {res['title']} {res['conf']}%")
-        if res["sprayMs"] > 0:
-            spray_for(res["sprayMs"])
 
     threading.Thread(target=work, daemon=True).start()
 
 
-for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm", on_arm),
+for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("cnn_predict", on_cnn_predict)]:
     web_ui.on_message(name, fn)
+
+
+# ---------------- Optional standalone stereo depth & MJPEG fallback ----------------
+# Used only when STANDALONE_DEPTH=1 (when ROS 2 spartan_depth_cam is not running).
+def start_standalone_depth_server():
+    if os.environ.get("STANDALONE_DEPTH") != "1" or cv2 is None or np is None:
+        return
+    calib_path = os.environ.get(
+        "STEREO_CALIB",
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "src", "spartan", "spartan_depth_cam", "config", "stereo_calib.npz",
+        ),
+    )
+    if not os.path.isfile(calib_path):
+        log(f"Standalone depth disabled: calib not found at {calib_path}")
+        return
+
+    c = np.load(calib_path)
+    W, H = (int(v) for v in c["size"])
+    s = 0.25
+    w, h = int(W * s), int(H * s)
+
+    def scaled(M):
+        M = M.copy()
+        M[:2] *= s
+        return M
+
+    K1s, K2s, P1s, P2s = scaled(c["K1"]), scaled(c["K2"]), scaled(c["P1"]), scaled(c["P2"])
+    ml = cv2.initUndistortRectifyMap(K1s, c["D1"], c["R1"], P1s, (w, h), cv2.CV_16SC2)
+    mr = cv2.initUndistortRectifyMap(K2s, c["D2"], c["R2"], P2s, (w, h), cv2.CV_16SC2)
+    f = float(P1s[0, 0])
+    B = float(-P2s[0, 3] / P2s[0, 0])
+    nd = 32
+    sgbm = cv2.StereoSGBM_create(
+        minDisparity=0, numDisparities=nd, blockSize=5,
+        P1=8 * 3 * 25, P2=32 * 3 * 25, disp12MaxDiff=1,
+        uniquenessRatio=10, speckleWindowSize=100, speckleRange=2,
+        mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
+    )
+
+    feed_lock = threading.Lock()
+    latest = {"rgb": None, "depth": None, "stats": {"center_m": None, "min_m": None, "mean_m": None, "ts": 0.0}}
+
+    def cam_worker():
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_V4L2)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, W * 2)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not cap.isOpened():
+            log("Standalone depth: cannot open stereo camera")
+            return
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                time.sleep(0.05)
+                continue
+            L = cv2.remap(cv2.resize(frame[:, :W], (w, h), interpolation=cv2.INTER_AREA), *ml, cv2.INTER_LINEAR)
+            R = cv2.remap(cv2.resize(frame[:, W:], (w, h), interpolation=cv2.INTER_AREA), *mr, cv2.INTER_LINEAR)
+            disp = sgbm.compute(
+                cv2.cvtColor(L, cv2.COLOR_BGR2GRAY),
+                cv2.cvtColor(R, cv2.COLOR_BGR2GRAY),
+            ).astype(np.float32) / 16.0
+            vis = cv2.applyColorMap(
+                cv2.convertScaleAbs(np.clip(disp, 0, nd), alpha=255.0 / nd), cv2.COLORMAP_JET
+            )
+            vis[disp <= 1.0] = 0
+
+            valid = disp > 1.0
+            stats = {"center_m": None, "min_m": None, "mean_m": None, "ts": time.time()}
+            if np.any(valid):
+                z_map = np.zeros_like(disp)
+                z_map[valid] = (f * B) / disp[valid]
+                z_valid = z_map[valid & (z_map > 0.3) & (z_map < 5.0)]
+                if len(z_valid) > 0:
+                    stats["min_m"] = round(float(np.percentile(z_valid, 5)), 3)
+                    stats["mean_m"] = round(float(np.mean(z_valid)), 3)
+                cy, cx = h // 2, w // 2
+                ry, rx = max(8, h // 10), max(8, w // 10)
+                roi = z_map[cy - ry:cy + ry, cx - rx:cx + rx]
+                roi_v = roi[(roi > 0.3) & (roi < 5.0)]
+                if len(roi_v) > 0:
+                    stats["center_m"] = round(float(np.median(roi_v)), 3)
+                cv2.drawMarker(vis, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
+
+            _, jpg_rgb = cv2.imencode(".jpg", L, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            _, jpg_dep = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            with feed_lock:
+                latest["rgb"] = jpg_rgb.tobytes()
+                latest["depth"] = jpg_dep.tobytes()
+                latest["stats"] = stats
+            time.sleep(0.08)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/depth_stats.json":
+                with feed_lock:
+                    body = json.dumps(latest["stats"]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path in ("/stream.mjpg", "/depth.mjpg"):
+                key = "depth" if path == "/depth.mjpg" else "rgb"
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                try:
+                    while True:
+                        with feed_lock:
+                            jpg = latest[key]
+                        if jpg:
+                            self.wfile.write(
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode()
+                                + b"\r\n\r\n"
+                                + jpg
+                                + b"\r\n"
+                            )
+                        time.sleep(0.1)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", FEED_PORT), Handler)
+    except OSError as e:
+        log(f"Standalone depth HTTP skipped (port {FEED_PORT} busy): {e}")
+        return
+    threading.Thread(target=cam_worker, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log(f"Standalone depth MJPEG server running on :{FEED_PORT}")
+
+
+start_standalone_depth_server()
 
 
 # ---------------- GPS + IMU (data comes from the sketch) ----------------
@@ -308,18 +430,20 @@ threading.Thread(target=resources_loop, daemon=True).start()
 def telemetry_loop():
     while True:
         with lock:
-            # Safety: stop if the browser stops sending commands
-            if (state["linear"] or state["angular"]) and time.time() - \
-                    state["last_cmd"] > WATCHDOG_S:
+            # Safety: stop rover/arm if the browser stops sending commands
+            now = time.time()
+            if (state["linear"] or state["angular"]) and now - state["last_cmd"] > WATCHDOG_S:
                 stop_motors()
                 log("Watchdog: no commands, motors stopped")
+            if any(state["arm_dir"]) and now - state["last_arm_cmd"] > WATCHDOG_S:
+                stop_arm()
+                log("Watchdog: no arm commands, arm stopped")
             left, right = wheel_speeds(state["linear"], state["angular"])
         web_ui.send_message("telemetry", {
             "battery": 87,                    # TODO: real reading
             "heading": read_imu()["yaw"],     # raw yaw; the dashboard applies sign/offset
             "gps": read_gps(),
             "rpm": [round(left * 130), round(right * 130)],   # estimate from command
-            "spraying": state["spraying"],
         })
         time.sleep(0.5)
 

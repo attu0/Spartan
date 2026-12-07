@@ -14,11 +14,10 @@
       lon: 74.26380
     };
 
-    // 3-DOF Arm Joint State
-    let armCur = { base: 90, shoulder: 115, elbow: 75 };
-    let armTgt = { base: 90, shoulder: 115, elbow: 75 };
-    let isAutoSpraying = false;
-    let sprayParticles = [];
+    // 3-DOF Arm Joint State (integrated open-loop simulation + direction commands)
+    let armCur = { base: 90, shoulder: 115, endEffector: 75 };
+    let armDir = { base: 0, shoulder: 0, endEffector: 0 };
+    const ARM_DEADBAND = 0.15;
 
     // Plant Leaf CNN State
     let currentLeafSample = 'early_blight';
@@ -101,12 +100,13 @@
 
       if (isSimMode) {
         document.getElementById('toastAlert').classList.remove('show');
-        logSerial('Sim Mode: ON — 60FPS Rover, 3-DOF Arm & CNN Auto-Sprinkler enabled');
+        logSerial('Sim Mode: ON — Rover, Robotic Arm & Stereo Depth/CNN sim enabled');
       } else if (!isConnected) {
         roverState.dir = 'STOP';
         roverState.rpmL = 0;
         roverState.rpmR = 0;
-        isAutoSpraying = false;
+        stopArmLocal();
+        setFeedMode('off');
         detectedBBox = null;
         logSerial('Sim Mode: OFF — Hardware standby');
       }
@@ -136,7 +136,8 @@
     socket.on('disconnect', () => {
       setLink(false, 'Link lost');
       stopDriveLocal();
-      logSerial('Link lost - rover stops after 0.5 s without commands');
+      stopArmLocal();
+      logSerial('Link lost - rover & arm stop after 0.5 s without commands');
     });
     socket.on('connect_error', () => setLink(false, 'Connecting…'));
 
@@ -148,11 +149,6 @@
     socket.on('telemetry', t => {
       if (t.gps && t.gps.fix) {
         roverState.lat = +t.gps.lat; roverState.lon = +t.gps.lon;
-        document.getElementById('gpsLatTxt').textContent = `LAT: ${Math.abs(roverState.lat).toFixed(5)}° ${roverState.lat >= 0 ? 'N' : 'S'}`;
-        document.getElementById('gpsLonTxt').textContent = `LON: ${Math.abs(roverState.lon).toFixed(5)}° ${roverState.lon >= 0 ? 'E' : 'W'}`;
-      } else if (t.gps && !isSimMode) {
-        document.getElementById('gpsLatTxt').textContent = 'LAT: no fix';
-        document.getElementById('gpsLonTxt').textContent = 'LON: no fix';
       }
       if (!isSimMode && t.rpm) {
         roverState.rpmL = t.rpm[0]; roverState.rpmR = t.rpm[1];
@@ -227,9 +223,9 @@
 
     function emergencyStop() {
       stopDriveLocal();
-      isAutoSpraying = false;
+      stopArmLocal();
       if (isConnected) socket.emit('estop', {});
-      logSerial('EMERGENCY STOP — All motors & nozzle halted');
+      logSerial('EMERGENCY STOP — All motors & arm actuators halted');
     }
 
     // D-pad (pointer events: mouse + touch, pointer captured so sliding off the button still releases)
@@ -296,11 +292,6 @@
 
       const nx = +(dx / maxR).toFixed(2);
       const ny = +(-dy / maxR).toFixed(2);
-      const deg = Math.round((Math.atan2(ny, nx) * 180) / Math.PI);
-
-      document.getElementById('joyX').textContent = `X-Axis: ${nx.toFixed(2)}`;
-      document.getElementById('joyY').textContent = `Y-Axis: ${ny.toFixed(2)}`;
-      document.getElementById('joyDeg').textContent = `Heading: ${deg}°`;
 
       roverState.vx = nx;
       roverState.vy = ny;
@@ -319,9 +310,6 @@
       if (!joyDragging) return;
       joyDragging = false;
       joyStick.style.transform = `translate(0px, 0px)`;
-      document.getElementById('joyX').textContent = `X-Axis: 0.00`;
-      document.getElementById('joyY').textContent = `Y-Axis: 0.00`;
-      document.getElementById('joyDeg').textContent = `Heading: 0°`;
       if (isConnected || isSimMode) setRoverDrive('STOP');
     }
 
@@ -335,127 +323,294 @@
     window.addEventListener('pointerup', resetJoystick);
     window.addEventListener('pointercancel', resetJoystick);
 
-    // ==================== PANEL 2: 3-DOF ARM KINEMATICS ====================
-    const sBase = document.getElementById('sliderBase');
-    const sShoulder = document.getElementById('sliderShoulder');
-    const sElbow = document.getElementById('sliderElbow');
+    // ==================== PANEL 2: ROBOTIC ARM (OPEN-LOOP SPRING-RETURN JOYSTICKS) ====================
+    const armJoyBase = document.getElementById('armJoyBase');
+    const armJoyStick = document.getElementById('armJoyStick');
+    const eeJoyTrack = document.getElementById('eeJoyTrack');
+    const eeJoyKnob = document.getElementById('eeJoyKnob');
+    let armJoyDragging = false;
+    let eeJoyDragging = false;
+    let armTimer = null;
 
-    let armSendTimer = null;
-    function sendArmThrottled() {
-      if (armSendTimer) return;
-      armSendTimer = setTimeout(() => {
-        armSendTimer = null;
-        sendWS({ type: 'arm', joints: [armTgt.base, armTgt.shoulder, armTgt.elbow] }, true);
-      }, 50);
+    function pushArmDir() {
+      if (isConnected) socket.emit('arm_dir', armDir);
     }
 
-    function updateArmTarget(base, shoulder, elbow, label = 'Custom') {
-      if (!requireActiveHardware()) {
-        sBase.value = armTgt.base;
-        sShoulder.value = armTgt.shoulder;
-        sElbow.value = armTgt.elbow;
-        return;
+    function formatDirLabel(val, posTxt, negTxt) {
+      if (val > ARM_DEADBAND) return `${posTxt} +${val.toFixed(2)}`;
+      if (val < -ARM_DEADBAND) return `${negTxt} ${val.toFixed(2)}`;
+      return 'CENTER (0.00)';
+    }
+
+    function updateArmDirUI() {
+      const bEl = document.getElementById('dirBaseTxt');
+      const sEl = document.getElementById('dirShoulderTxt');
+      const eEl = document.getElementById('dirEeTxt');
+      const eeBadge = document.getElementById('eeDirBadge');
+      const stateEl = document.getElementById('armStateTxt');
+
+      bEl.textContent = formatDirLabel(armDir.base, 'RIGHT', 'LEFT');
+      sEl.textContent = formatDirLabel(armDir.shoulder, 'UP', 'DOWN');
+      eEl.textContent = formatDirLabel(armDir.endEffector, 'CLOSE', 'OPEN');
+
+      bEl.classList.toggle('active', Math.abs(armDir.base) > ARM_DEADBAND);
+      sEl.classList.toggle('active', Math.abs(armDir.shoulder) > ARM_DEADBAND);
+      eEl.classList.toggle('active', Math.abs(armDir.endEffector) > ARM_DEADBAND);
+
+      if (Math.abs(armDir.endEffector) > ARM_DEADBAND) {
+        eeBadge.textContent = `${armDir.endEffector > 0 ? 'CLOSE' : 'OPEN'} / ${armDir.endEffector.toFixed(2)}`;
+      } else {
+        eeBadge.textContent = 'HOLD / 0.00';
       }
-      armTgt = { base: +base, shoulder: +shoulder, elbow: +elbow };
-      sBase.value = armTgt.base;
-      sShoulder.value = armTgt.shoulder;
-      sElbow.value = armTgt.elbow;
-      document.getElementById('valBase').textContent = `${armTgt.base}°`;
-      document.getElementById('valShoulder').textContent = `${armTgt.shoulder}°`;
-      document.getElementById('valElbow').textContent = `${armTgt.elbow}°`;
-      document.getElementById('armPoseTxt').textContent = `Pose: ${label}`;
-      document.getElementById('armPoseChip').textContent = `POSE: ${label.toUpperCase()}`;
-      document.getElementById('yawChip').textContent = `BASE YAW: ${armTgt.base}°`;
-      sendArmThrottled();
+
+      const active = Math.abs(armDir.base) > ARM_DEADBAND ||
+                     Math.abs(armDir.shoulder) > ARM_DEADBAND ||
+                     Math.abs(armDir.endEffector) > ARM_DEADBAND;
+      stateEl.textContent = active ? 'Moving (Open-Loop)' : 'Open-Loop Idle';
     }
 
-    [sBase, sShoulder, sElbow].forEach(el => {
-      el.addEventListener('input', () => updateArmTarget(sBase.value, sShoulder.value, sElbow.value, 'Manual'));
+    function syncArmStream() {
+      updateArmDirUI();
+      pushArmDir();
+      const moving = armDir.base !== 0 || armDir.shoulder !== 0 || armDir.endEffector !== 0;
+      if (moving && !armTimer) armTimer = setInterval(pushArmDir, 100);
+      if (!moving && armTimer) { clearInterval(armTimer); armTimer = null; }
+    }
+
+    function stopArmLocal() {
+      armJoyDragging = false;
+      eeJoyDragging = false;
+      armJoyStick.classList.remove('dragging');
+      eeJoyKnob.classList.remove('dragging');
+      armJoyStick.style.transform = 'translate(0px, 0px)';
+      eeJoyKnob.style.transform = 'translateX(0px)';
+      armDir = { base: 0, shoulder: 0, endEffector: 0 };
+      syncArmStream();
+    }
+
+    function handleArmJoyMove(clientX, clientY) {
+      if (!armJoyDragging) return;
+      if (!requireActiveHardware()) { stopArmLocal(); return; }
+      const rect = armJoyBase.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width * 0.34;
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) {
+        dx = (dx / dist) * maxR;
+        dy = (dy / dist) * maxR;
+      }
+      armJoyStick.style.transform = `translate(${dx}px, ${dy}px)`;
+      const nx = +(dx / maxR).toFixed(2);
+      const ny = +(-dy / maxR).toFixed(2);
+      armDir.base = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
+      armDir.shoulder = Math.abs(ny) < ARM_DEADBAND ? 0 : ny;
+      syncArmStream();
+    }
+
+    function resetArmJoystick() {
+      if (!armJoyDragging) return;
+      armJoyDragging = false;
+      armJoyStick.classList.remove('dragging');
+      armJoyStick.style.transform = 'translate(0px, 0px)';
+      armDir.base = 0;
+      armDir.shoulder = 0;
+      syncArmStream();
+    }
+
+    armJoyBase.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (armJoyBase.setPointerCapture) armJoyBase.setPointerCapture(e.pointerId);
+      armJoyDragging = true;
+      armJoyStick.classList.add('dragging');
+      handleArmJoyMove(e.clientX, e.clientY);
     });
+    window.addEventListener('pointermove', (e) => handleArmJoyMove(e.clientX, e.clientY));
+    window.addEventListener('pointerup', resetArmJoystick);
+    window.addEventListener('pointercancel', resetArmJoystick);
 
-    const POSES = {
-      HOME:  { base: 90, shoulder: 115, elbow: 75 },
-      SCAN:  { base: 90, shoulder: 85,  elbow: 110 },
-      SPRAY: { base: 90, shoulder: 68,  elbow: 95 },
-      STOW:  { base: 90, shoulder: 148, elbow: 35 }
-    };
+    function handleEeJoyMove(clientX) {
+      if (!eeJoyDragging) return;
+      if (!requireActiveHardware()) { stopArmLocal(); return; }
+      const rect = eeJoyTrack.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const maxX = Math.max(20, rect.width / 2 - 18);
+      let dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
+      eeJoyKnob.style.transform = `translateX(${dx}px)`;
+      const nx = +(dx / maxX).toFixed(2);
+      armDir.endEffector = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
+      syncArmStream();
+    }
 
-    document.querySelectorAll('[data-pose]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const p = POSES[btn.dataset.pose];
-        updateArmTarget(p.base, p.shoulder, p.elbow, btn.dataset.pose);
-      });
+    function resetEeJoystick() {
+      if (!eeJoyDragging) return;
+      eeJoyDragging = false;
+      eeJoyKnob.classList.remove('dragging');
+      eeJoyKnob.style.transform = 'translateX(0px)';
+      armDir.endEffector = 0;
+      syncArmStream();
+    }
+
+    eeJoyTrack.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (eeJoyTrack.setPointerCapture) eeJoyTrack.setPointerCapture(e.pointerId);
+      eeJoyDragging = true;
+      eeJoyKnob.classList.add('dragging');
+      handleEeJoyMove(e.clientX);
     });
+    window.addEventListener('pointermove', (e) => handleEeJoyMove(e.clientX));
+    window.addEventListener('pointerup', resetEeJoystick);
+    window.addEventListener('pointercancel', resetEeJoystick);
 
-    // ==================== PANEL 3: PLANT LEAF CNN & AUTO-SPRAY ====================
-    // ---- Live camera feed (MJPEG from the ROS 2 node, see ros/mjpeg_server.py) ----
+    window.addEventListener('blur', () => { if (armTimer) stopArmLocal(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden && armTimer) stopArmLocal(); });
+
+    // ==================== PANEL 3: CAMERA (LIVE FEED, DEPTH ESTIMATION & CNN) ====================
     const FEED_PORT = 8081;
     const FEED_BASE = window.FEED_BASE || `http://${location.hostname}:${FEED_PORT}`;
     const feedImg = document.getElementById('liveFeedImg');
     const feedStatus = document.getElementById('feedStatus');
     const feedBtn = document.getElementById('liveFeedBtn');
+    const depthBtn = document.getElementById('depthFeedBtn');
     const leafCanvasEl = document.getElementById('leafCanvas');
-    let liveOn = false, feedRetry = null;
+    const camModeTxt = document.getElementById('camModeTxt');
+
+    let feedMode = 'off'; // 'off' | 'live' | 'depth'
+    let feedRetry = null;
+    let depthStatsTimer = null;
+    let depthStats = { center_m: null, min_m: null, mean_m: null };
 
     function showFeedStatus(txt) { feedStatus.textContent = txt; feedStatus.hidden = !txt; }
 
-    function startFeed() {
-      clearTimeout(feedRetry);
-      showFeedStatus('Connecting to camera…');
-      feedImg.src = `${FEED_BASE}/stream.mjpg?t=${Date.now()}`;
+    function updateDepthUI(stats) {
+      depthStats = stats || { center_m: null, min_m: null, mean_m: null };
+      const fmtM = v => (typeof v === 'number' && Number.isFinite(v)) ? `${v.toFixed(2)} m` : '-- m';
+      document.getElementById('depthCenterTxt').textContent = `DIST: ${fmtM(depthStats.center_m)}`;
+      document.getElementById('depthMinTxt').textContent = `MIN: ${fmtM(depthStats.min_m)}`;
+      document.getElementById('depthStatCenter').textContent = fmtM(depthStats.center_m);
+      document.getElementById('depthStatMin').textContent = fmtM(depthStats.min_m);
+      document.getElementById('depthStatMean').textContent = fmtM(depthStats.mean_m);
     }
 
-    function setLiveFeed(on) {
-      if (on === liveOn) return;
-      liveOn = on;
-      feedBtn.classList.toggle('active', on);
-      feedBtn.textContent = on ? '⏹ Stop Feed' : '📹 Live Feed';
-      leafCanvasEl.hidden = on;
-      feedImg.hidden = !on;
-      if (on) {
-        uploadedLeafImg = null; detectedBBox = null;
-        startFeed();
-        logSerial('Live feed: ON');
-      } else {
-        clearTimeout(feedRetry);
-        feedImg.removeAttribute('src');      // closes the HTTP stream so the board stops encoding
+    async function pollDepthStats() {
+      if (isSimMode && !isConnected) {
+        const t = Date.now() / 1000;
+        const center = 0.72 + Math.sin(t * 0.9) * 0.14;
+        const min = Math.max(0.32, center - 0.19 + Math.cos(t * 1.3) * 0.04);
+        const mean = center + 0.34;
+        updateDepthUI({ center_m: center, min_m: min, mean_m: mean });
+        return;
+      }
+      try {
+        const r = await fetch(`${FEED_BASE}/depth_stats.json`, { cache: 'no-store' });
+        if (r.ok) {
+          const data = await r.json();
+          updateDepthUI(data);
+        }
+      } catch (e) { /* depth server offline */ }
+    }
+
+    function startDepthPolling() {
+      if (depthStatsTimer) return;
+      pollDepthStats();
+      depthStatsTimer = setInterval(pollDepthStats, 250);
+    }
+
+    function stopDepthPolling() {
+      if (depthStatsTimer) { clearInterval(depthStatsTimer); depthStatsTimer = null; }
+    }
+
+    function startStream(mode) {
+      clearTimeout(feedRetry);
+      const ep = mode === 'depth' ? 'depth.mjpg' : 'stream.mjpg';
+      showFeedStatus(mode === 'depth' ? 'Connecting to depth stream…' : 'Connecting to camera…');
+      feedImg.src = `${FEED_BASE}/${ep}?t=${Date.now()}`;
+    }
+
+    function setFeedMode(mode) {
+      if (mode === feedMode) mode = 'off';
+      feedMode = mode;
+
+      feedBtn.classList.toggle('active', mode === 'live');
+      depthBtn.classList.toggle('active', mode === 'depth');
+      feedBtn.textContent = mode === 'live' ? '⏹ Stop Live' : '📹 Live Feed';
+      depthBtn.textContent = mode === 'depth' ? '⏹ Stop Depth' : '🌊 Depth Feed';
+
+      clearTimeout(feedRetry);
+
+      if (mode === 'off') {
+        leafCanvasEl.hidden = false;
+        feedImg.hidden = true;
+        feedImg.removeAttribute('src');
         showFeedStatus('');
-        logSerial('Live feed: OFF');
+        stopDepthPolling();
+        camModeTxt.textContent = 'QRB2210 Vision';
+        logSerial('Camera feed: OFF');
+        return;
+      }
+
+      uploadedLeafImg = null;
+      detectedBBox = null;
+      startDepthPolling();
+
+      if (isSimMode && !isConnected) {
+        // Offline Sim Mode: render synthetic RGB / depth map directly on leafCanvas
+        leafCanvasEl.hidden = false;
+        feedImg.hidden = true;
+        feedImg.removeAttribute('src');
+        showFeedStatus('');
+        camModeTxt.textContent = mode === 'depth' ? 'Sim Stereo Depth' : 'Sim RGB Feed';
+        logSerial(mode === 'depth' ? 'Depth feed: ON (Sim Mode)' : 'Live feed: ON (Sim Mode)');
+      } else {
+        leafCanvasEl.hidden = true;
+        feedImg.hidden = false;
+        camModeTxt.textContent = mode === 'depth' ? 'Stereo Depth Feed' : 'Live RGB Feed';
+        startStream(mode);
+        logSerial(mode === 'depth' ? 'Depth feed: ON' : 'Live feed: ON');
       }
     }
 
     feedImg.addEventListener('load', () => showFeedStatus(''));
     feedImg.addEventListener('error', () => {
-      if (!liveOn) return;
-      showFeedStatus('No signal — is the camera stream node running?');
-      feedRetry = setTimeout(() => { if (liveOn) startFeed(); }, 3000);
+      if (feedMode === 'off') return;
+      if (isSimMode) {
+        leafCanvasEl.hidden = false;
+        feedImg.hidden = true;
+        showFeedStatus('');
+        return;
+      }
+      showFeedStatus('No signal — is spartan_stereo / mjpeg_server running?');
+      feedRetry = setTimeout(() => { if (feedMode !== 'off') startStream(feedMode); }, 3000);
     });
-    feedBtn.addEventListener('click', () => setLiveFeed(!liveOn));
+
+    feedBtn.addEventListener('click', () => setFeedMode('live'));
+    depthBtn.addEventListener('click', () => setFeedMode('depth'));
 
     // Save CPU/bandwidth on the board while the tab is hidden
     document.addEventListener('visibilitychange', () => {
-      if (!liveOn) return;
+      if (feedMode === 'off' || (isSimMode && !isConnected)) return;
       if (document.hidden) { clearTimeout(feedRetry); feedImg.removeAttribute('src'); }
-      else startFeed();
+      else startStream(feedMode);
     });
 
     document.getElementById('leafUpload').addEventListener('change', (e) => {
       const file = e.target.files[0];
       if (!file) return;
       const img = new Image();
-      img.onload = () => { setLiveFeed(false); uploadedLeafImg = img; detectedBBox = null; };
+      img.onload = () => { setFeedMode('off'); uploadedLeafImg = img; detectedBBox = null; };
       img.src = URL.createObjectURL(file);
     });
 
     function setPipelineStep(step) {
-      [1, 2, 3, 4].forEach(n => {
+      [1, 2, 3].forEach(n => {
         document.getElementById(`step${n}`).classList.toggle('active', n <= step);
       });
     }
 
     // Applies a CNN result (from the board, or from the local sim samples)
     function applyCNNResult(res) {
-      if (res.sprayMs == null) res.sprayMs = res.spray_ms || 0;
       if (res.sample && LEAF_SAMPLES[res.sample]) currentLeafSample = res.sample;
       if (!res.bbox) res.bbox = LEAF_SAMPLES[currentLeafSample].bbox;
       setPipelineStep(3);
@@ -471,31 +626,7 @@
       arc.style.stroke = res.sprayMs > 0 ? '#F59E0B' : '#10B981';
 
       document.getElementById('diseaseNameTxt').textContent = res.title.toUpperCase();
-
-      setTimeout(() => {
-        setPipelineStep(4);
-        const banner = document.getElementById('nozzleBanner');
-        const stateTxt = document.getElementById('nozzleStateTxt');
-
-        if (res.sprayMs > 0) {
-          updateArmTarget(90, 68, 95, 'Auto-Spray');
-          isAutoSpraying = true;
-          banner.className = 'nozzle-auto-banner spraying';
-          stateTxt.textContent = `AUTO-SPRAYING (${(res.sprayMs / 1000).toFixed(1)}s)`;
-          logSerial(`CNN: ${res.title} (${res.conf}%) -> Auto-Spraying for ${res.sprayMs}ms`);
-
-          setTimeout(() => {
-            isAutoSpraying = false;
-            banner.className = 'nozzle-auto-banner';
-            stateTxt.textContent = 'SPRAY COMPLETE • STANDBY';
-          }, res.sprayMs);
-        } else {
-          isAutoSpraying = false;
-          banner.className = 'nozzle-auto-banner bypassed';
-          stateTxt.textContent = 'BYPASSED • HEALTHY LEAF';
-          logSerial(`CNN: Healthy Leaf (${res.conf}%) -> Sprinkler bypassed`);
-        }
-      }, 350);
+      logSerial(`CNN Diagnosis: ${res.title} (${res.conf}%)`);
     }
 
     document.getElementById('scanLeafBtn').addEventListener('click', () => {
@@ -504,13 +635,12 @@
       scanLaserY = 0;
       setPipelineStep(1);
       if (!isConnected) document.getElementById('cpuTxt').textContent = '44%';
-      updateArmTarget(90, 85, 110, 'Scanning');
 
       setTimeout(() => setPipelineStep(2), 400);
       if (isConnected && !isSimMode) {
-        // Real inference on the board: send the live frame (or an uploaded image) if there is one.
+        // Real inference on the board: capture from live RGB feed (or upload / board camera)
         let image = null, source = 'arm_camera';
-        const frameSrc = (liveOn && feedImg.naturalWidth) ? feedImg : uploadedLeafImg;
+        const frameSrc = (feedMode === 'live' && feedImg.naturalWidth) ? feedImg : uploadedLeafImg;
         if (frameSrc) {
           const c = document.createElement('canvas');
           c.width = 224; c.height = 224;
@@ -522,6 +652,8 @@
         }
         socket.emit('cnn_predict', { source, sample: null, image });
       } else {
+        if (feedMode === 'depth') setFeedMode('off');
+        startDepthPolling();
         currentLeafSample = SIM_ORDER[simIdx++ % SIM_ORDER.length];
         setTimeout(() => applyCNNResult(LEAF_SAMPLES[currentLeafSample]), 1150);
       }
@@ -539,8 +671,6 @@
       if ((isSimMode && !isConnected) && (Math.abs(roverState.rpmL) > 0 || Math.abs(roverState.rpmR) > 0)) {
         roverState.lat += roverState.vy * 0.000004;
         roverState.lon += roverState.vx * 0.000004;
-        document.getElementById('gpsLatTxt').textContent = `LAT: ${roverState.lat.toFixed(4)}° N`;
-        document.getElementById('gpsLonTxt').textContent = `LON: ${roverState.lon.toFixed(4)}° E`;
       }
     }
 
@@ -612,11 +742,16 @@
       const W = armCanvas.width, H = armCanvas.height;
       aCtx.clearRect(0, 0, W, H);
 
+      // Open-loop velocity integration (direction only, holds position when centered)
       if (isConnected || isSimMode) {
-        armCur.base += (armTgt.base - armCur.base) * 0.12;
-        armCur.shoulder += (armTgt.shoulder - armCur.shoulder) * 0.12;
-        armCur.elbow += (armTgt.elbow - armCur.elbow) * 0.12;
+        armCur.base = (armCur.base + armDir.base * 1.8 + 360) % 360;
+        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.25));
+        armCur.endEffector = Math.max(10, Math.min(170, armCur.endEffector + armDir.endEffector * 1.6));
       }
+
+      document.getElementById('armYawChip').textContent = `BASE: ${Math.round(armCur.base)}°`;
+      document.getElementById('armShoulderChip').textContent = `SHOULDER: ${Math.round(armCur.shoulder)}°`;
+      document.getElementById('armGripChip').textContent = `END EFF: ${Math.round(armCur.endEffector)}°`;
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
 
@@ -628,54 +763,96 @@
       aCtx.lineTo(W - 20, H - 16);
       aCtx.stroke();
 
-      // Target Plant on Right Side in front of the arm
-      const plantX = 335, plantY = H - 16;
-      aCtx.strokeStyle = '#15803D';
-      aCtx.lineWidth = 3;
-      aCtx.beginPath();
-      aCtx.moveTo(plantX, plantY);
-      aCtx.lineTo(plantX, plantY - 95);
-      aCtx.stroke();
-      [{dx: -18, dy: -72, r: -0.35}, {dx: 16, dy: -54, r: 0.35}].forEach(lf => {
-        aCtx.save();
-        aCtx.translate(plantX + lf.dx, plantY + lf.dy);
-        aCtx.rotate(lf.r);
-        aCtx.fillStyle = isAutoSpraying ? '#10B981' : '#16A34A';
-        aCtx.beginPath();
-        aCtx.ellipse(0, 0, 16, 8, 0, 0, Math.PI * 2);
-        aCtx.fill();
-        aCtx.restore();
-      });
+      // Base turntable (2.5D projection: yaw=90° faces right, 0° toward viewer, 270° left, 180° away)
+      const baseX = W * 0.5, baseY = H - 28;
+      const yawRad = ((armCur.base - 90) * Math.PI) / 180;
+      const cosY = Math.cos(yawRad);
+      const sinY = Math.sin(yawRad);
 
-      const baseX = 165, baseY = H - 22;
+      // Top-down Base Yaw mini-dial in bottom-left
+      const dialX = 48, dialY = H - 56, dialR = 23;
+      aCtx.save();
+      aCtx.strokeStyle = light ? '#94A3B8' : '#334155';
+      aCtx.fillStyle = light ? 'rgba(248,250,252,0.85)' : 'rgba(15,23,42,0.85)';
+      aCtx.lineWidth = 1.5;
+      aCtx.beginPath();
+      aCtx.arc(dialX, dialY, dialR, 0, Math.PI * 2);
+      aCtx.fill();
+      aCtx.stroke();
+      aCtx.strokeStyle = '#00B5BC';
+      aCtx.lineWidth = 2.5;
+      aCtx.beginPath();
+      aCtx.moveTo(dialX, dialY);
+      aCtx.lineTo(dialX + cosY * (dialR - 4), dialY - sinY * (dialR - 4));
+      aCtx.stroke();
+      aCtx.fillStyle = '#38BDF8';
+      aCtx.beginPath();
+      aCtx.arc(dialX + cosY * (dialR - 4), dialY - sinY * (dialR - 4), 3, 0, Math.PI * 2);
+      aCtx.fill();
+      aCtx.fillStyle = light ? '#475569' : '#94A3B8';
+      aCtx.font = 'bold 9px "IBM Plex Mono", monospace';
+      aCtx.textAlign = 'center';
+      aCtx.fillText('TOP YAW', dialX, dialY + dialR + 11);
+      aCtx.restore();
+
+      // Pedestal + rotating turntable ellipse
       aCtx.fillStyle = '#1E293B';
       aCtx.strokeStyle = '#00979D';
       aCtx.lineWidth = 2;
       aCtx.beginPath();
-      aCtx.roundRect(baseX - 48, baseY, 96, 16, 4);
+      aCtx.roundRect(baseX - 42, baseY + 2, 84, 12, 4);
       aCtx.fill();
       aCtx.stroke();
 
-      aCtx.fillStyle = '#00979D';
-      aCtx.fillRect(baseX - 18, baseY - 10, 36, 10);
+      aCtx.fillStyle = '#0F172A';
+      aCtx.strokeStyle = '#00B5BC';
+      aCtx.beginPath();
+      aCtx.ellipse(baseX, baseY - 2, 34, 10, 0, 0, Math.PI * 2);
+      aCtx.fill();
+      aCtx.stroke();
 
-      const L1 = 64, L2 = 56;
-      const shRad = (-armCur.shoulder * Math.PI) / 180;
-      const j1x = baseX + Math.cos(shRad) * L1;
-      const j1y = (baseY - 10) + Math.sin(shRad) * L1;
+      // Rotating yaw marker on the turntable
+      aCtx.strokeStyle = '#F59E0B';
+      aCtx.lineWidth = 2.5;
+      aCtx.beginPath();
+      aCtx.moveTo(baseX, baseY - 2);
+      aCtx.lineTo(baseX + cosY * 30, baseY - 2 - sinY * 8);
+      aCtx.stroke();
 
-      const elRad = shRad + ((90 - armCur.elbow) * Math.PI) / 180;
-      const j2x = j1x + Math.cos(elRad) * L2;
-      const j2y = j1y + Math.sin(elRad) * L2;
+      // Shoulder & Forearm kinematics projected by Base Yaw
+      const L1 = 70, L2 = 60;
+      const shRad = (armCur.shoulder * Math.PI) / 180;
+      const r1 = Math.cos(shRad) * L1;
+      const z1 = Math.sin(shRad) * L1;
 
+      const elPitch = shRad - (72 * Math.PI) / 180;
+      const r2 = r1 + Math.cos(elPitch) * L2;
+      const z2 = z1 + Math.sin(elPitch) * L2;
+
+      const proj = (r, z) => [
+        baseX + r * cosY,
+        (baseY - 6) - z - r * sinY * 0.22
+      ];
+
+      const [j0x, j0y] = [baseX, baseY - 6];
+      const [j1x, j1y] = proj(r1, z1);
+      const [j2x, j2y] = proj(r2, z2);
+
+      // Depth-based shading so rotating away dims slightly and rotating forward brightens
+      const depthShade = sinY < 0 ? 1 : 0.78;
+      aCtx.save();
+      aCtx.globalAlpha = depthShade;
+
+      // Upper arm (Shoulder)
       aCtx.strokeStyle = '#00B5BC';
       aCtx.lineWidth = 9;
       aCtx.lineCap = 'round';
       aCtx.beginPath();
-      aCtx.moveTo(baseX, baseY - 10);
+      aCtx.moveTo(j0x, j0y);
       aCtx.lineTo(j1x, j1y);
       aCtx.stroke();
 
+      // Forearm
       aCtx.strokeStyle = '#38BDF8';
       aCtx.lineWidth = 7;
       aCtx.beginPath();
@@ -683,7 +860,8 @@
       aCtx.lineTo(j2x, j2y);
       aCtx.stroke();
 
-      [[baseX, baseY - 10], [j1x, j1y]].forEach(([jx, jy]) => {
+      // Joint pivots
+      [[j0x, j0y], [j1x, j1y]].forEach(([jx, jy]) => {
         aCtx.fillStyle = '#0F172A';
         aCtx.strokeStyle = '#F8FAFC';
         aCtx.lineWidth = 2;
@@ -693,62 +871,79 @@
         aCtx.stroke();
       });
 
+      // End Effector + Stereo Camera Head
+      const screenAngle = Math.atan2(j2y - j1y, j2x - j1x);
+      const jawOpen = ((180 - armCur.endEffector) / 180) * 0.45 + 0.1;
       aCtx.save();
       aCtx.translate(j2x, j2y);
-      aCtx.rotate(elRad);
+      aCtx.rotate(screenAngle);
 
-      aCtx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      // Stereo camera FOV cone
+      aCtx.fillStyle = 'rgba(56, 189, 248, 0.14)';
       aCtx.beginPath();
-      aCtx.moveTo(12, -3);
-      aCtx.lineTo(72, -26);
-      aCtx.lineTo(72, 20);
+      aCtx.moveTo(10, -4);
+      aCtx.lineTo(54, -20);
+      aCtx.lineTo(54, 12);
       aCtx.closePath();
       aCtx.fill();
 
+      // Camera / wrist body
       aCtx.fillStyle = '#0F172A';
       aCtx.strokeStyle = '#00B5BC';
       aCtx.lineWidth = 2;
       aCtx.beginPath();
-      aCtx.roundRect(-6, -9, 22, 18, 4);
+      aCtx.roundRect(-7, -8, 18, 16, 4);
       aCtx.fill();
       aCtx.stroke();
 
-      aCtx.fillStyle = '#F59E0B';
-      aCtx.fillRect(16, 2, 6, 5);
+      // Articulated End Effector jaws
+      aCtx.strokeStyle = '#F59E0B';
+      aCtx.lineWidth = 2.5;
+      aCtx.beginPath();
+      aCtx.moveTo(11, -3);
+      aCtx.lineTo(22, -3 - jawOpen * 16);
+      aCtx.moveTo(11, 3);
+      aCtx.lineTo(22, 3 + jawOpen * 16);
+      aCtx.stroke();
+
       aCtx.restore();
+      aCtx.restore();
+    }
 
-      if (isAutoSpraying && (isConnected || isSimMode)) {
-        for (let i = 0; i < 3; i++) {
-          sprayParticles.push({
-            x: j2x + Math.cos(elRad) * 20,
-            y: j2y + Math.sin(elRad) * 20,
-            vx: Math.cos(elRad + (Math.random() - 0.5) * 0.45) * (3.5 + Math.random() * 2),
-            vy: Math.sin(elRad + (Math.random() - 0.5) * 0.45) * (3.5 + Math.random() * 2),
-            alpha: 1
-          });
+    function drawSimulatedDepthMap(W, H) {
+      const t = Date.now() / 1000;
+      const cols = 42, rows = 18;
+      const cw = W / cols, ch = H / rows;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const nx = (c + 0.5) / cols - 0.5;
+          const ny = (r + 0.5) / rows - 0.5;
+          const blob = Math.exp(-(nx * nx * 12 + ny * ny * 10));
+          const wave = 0.12 * Math.sin(nx * 5 + t * 1.4) * Math.cos(ny * 4 - t);
+          const v = Math.max(0, Math.min(1, blob * 0.78 + 0.18 + wave));
+          const hue = (1 - v) * 240; // Red/yellow = close, blue = far (JET-style)
+          lCtx.fillStyle = `hsl(${hue}, 90%, 50%)`;
+          lCtx.fillRect(c * cw, r * ch, cw + 0.8, ch + 0.8);
         }
       }
-
-      for (let i = sprayParticles.length - 1; i >= 0; i--) {
-        const p = sprayParticles[i];
-        p.x += p.vx;
-        p.y += p.vy;
-        p.vy += 0.08;
-        p.alpha -= 0.03;
-        if (p.alpha <= 0) {
-          sprayParticles.splice(i, 1);
-          continue;
-        }
-        aCtx.fillStyle = `rgba(16, 185, 129, ${p.alpha})`;
-        aCtx.beginPath();
-        aCtx.arc(p.x, p.y, 2.6, 0, Math.PI * 2);
-        aCtx.fill();
-      }
+      // Target crosshair
+      lCtx.strokeStyle = 'rgba(255,255,255,0.85)';
+      lCtx.lineWidth = 1.5;
+      lCtx.beginPath();
+      lCtx.arc(W / 2, H / 2, 16, 0, Math.PI * 2);
+      lCtx.moveTo(W / 2 - 24, H / 2); lCtx.lineTo(W / 2 + 24, H / 2);
+      lCtx.moveTo(W / 2, H / 2 - 24); lCtx.lineTo(W / 2, H / 2 + 24);
+      lCtx.stroke();
     }
 
     function drawLeafCanvas() {
       const W = leafCanvas.width, H = leafCanvas.height;
       lCtx.clearRect(0, 0, W, H);
+
+      if (feedMode === 'depth' && isSimMode && !isConnected) {
+        drawSimulatedDepthMap(W, H);
+        return;
+      }
 
       if (uploadedLeafImg) {
         lCtx.drawImage(uploadedLeafImg, 0, 0, W, H);

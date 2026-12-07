@@ -25,6 +25,7 @@ setup(
     entry_points={
         "console_scripts": [
             "stereo_node = spartan_depth_cam.stereo_node:main",
+            "mjpeg_server = spartan_depth_cam.mjpeg_server:main",
             "capture_pairs = spartan_depth_cam.capture_pairs:main",
             "calibrate = spartan_depth_cam.calibrate:main",
         ],

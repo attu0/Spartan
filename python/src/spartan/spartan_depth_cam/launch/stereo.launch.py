@@ -24,15 +24,26 @@ def generate_launch_description():
     decls.append(DeclareLaunchArgument(
         "static_tf", default_value="true",
         description="publish map -> stereo_optical_frame (turn off once the rover has a real TF tree)"))
+    decls.append(DeclareLaunchArgument(
+        "enable_mjpeg", default_value="true",
+        description="serve /stream.mjpg, /depth.mjpg, /depth_stats.json over HTTP"))
+    decls.append(DeclareLaunchArgument(
+        "mjpeg_port", default_value="8081",
+        description="HTTP port for the MJPEG & depth stats server"))
 
     params = {n: ParameterValue(LaunchConfiguration(n), value_type=t) for n, _, t in ARGS}
 
     stereo = Node(package="spartan_depth_cam", executable="stereo_node",
                   name="stereo_node", output="screen", parameters=[params])
 
+    mjpeg = Node(package="spartan_depth_cam", executable="mjpeg_server",
+                 name="mjpeg_server", output="screen",
+                 parameters=[{"port": ParameterValue(LaunchConfiguration("mjpeg_port"), value_type=int)}],
+                 condition=IfCondition(LaunchConfiguration("enable_mjpeg")))
+
     tf = Node(package="tf2_ros", executable="static_transform_publisher",
               arguments=["--frame-id", "map", "--child-frame-id", LaunchConfiguration("frame_id"),
                          "--roll", "-1.5708", "--pitch", "0", "--yaw", "-1.5708"],
               condition=IfCondition(LaunchConfiguration("static_tf")))
 
-    return LaunchDescription(decls + [stereo, tf])
+    return LaunchDescription(decls + [stereo, mjpeg, tf])

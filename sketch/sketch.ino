@@ -28,16 +28,24 @@ StepperMotor *motorZ; // Z-axis (Driver 3 - Shoulder Side 1)
 #define A_DIR_PIN  13
 
 // ============================================================
-// SERVO (180° positional, standard servo) — gripper open/close
+// BASE AXIS (open-loop stepper direction; set spare pins if wired)
+// ============================================================
+
+#define BASE_STEP_PIN -1
+#define BASE_DIR_PIN  -1
+
+// ============================================================
+// SERVO (180° positional, standard servo) — End Effector
 // ============================================================
 
 #define SERVO_PIN 9
 
 const int SERVO_OPEN_ANGLE  = 0;
 const int SERVO_CLOSE_ANGLE = 180;
+const unsigned long END_EFF_STEP_MS = 25;
 
 Servo gripperServo;
-int servoAngle = SERVO_OPEN_ANGLE;  // current angle, for UI state
+int servoAngle = 75;                // current angle, for UI/jogging state
 
 // ============================================================
 // MOTOR STEP TIMING (smaller = faster, in microseconds)
@@ -49,6 +57,8 @@ unsigned long lastStepMicrosX = 0;
 unsigned long lastStepMicrosY = 0;
 unsigned long lastStepMicrosZ = 0;
 unsigned long lastStepMicrosA = 0;
+unsigned long lastStepMicrosBase = 0;
+unsigned long lastEndEffMs = 0;
 
 // ============================================================
 // CURRENT MOTOR STATE (-1, 0, 1)
@@ -58,6 +68,8 @@ int directionX = 0;
 int directionY = 0;
 int directionZ = 0;
 int directionA = 0;
+int directionBase = 0;
+int directionE = 0;
 int pumpState = 0;
 
 // ============================================================
@@ -277,6 +289,13 @@ void setup() {
   digitalWrite(A_STEP_PIN, LOW);
   digitalWrite(A_DIR_PIN, LOW);
 
+  if (BASE_STEP_PIN >= 0 && BASE_DIR_PIN >= 0) {
+    pinMode(BASE_STEP_PIN, OUTPUT);
+    pinMode(BASE_DIR_PIN, OUTPUT);
+    digitalWrite(BASE_STEP_PIN, LOW);
+    digitalWrite(BASE_DIR_PIN, LOW);
+  }
+
   cnc_shield.begin();
   cnc_shield.enable(); // Enables all 4 drivers (Pin 8 LOW)
 
@@ -290,9 +309,14 @@ void setup() {
   Bridge.provide("set_motor_x", set_motor_x);
   Bridge.provide("set_motor_y", set_motor_y);
 
+  Bridge.provide("set_joint_base", set_joint_base);
+  Bridge.provide("stop_joint_base", stop_joint_base);
+
   Bridge.provide("set_joint_za", set_joint_za);
   Bridge.provide("stop_joint_za", stop_joint_za);
   Bridge.provide("get_joint_za", get_joint_za);
+
+  Bridge.provide("set_end_effector_dir", set_end_effector_dir);
 
   Bridge.provide("stop_motor_x", stop_motor_x);
   Bridge.provide("stop_motor_y", stop_motor_y);
@@ -353,8 +377,20 @@ void loop() {
     digitalWrite(A_STEP_PIN, LOW);
   }
 
-  // servo is positional — no per-loop update needed, it just
-  // holds whatever angle it was last commanded to
+  if (BASE_STEP_PIN >= 0 && BASE_DIR_PIN >= 0 &&
+      directionBase != 0 && (now - lastStepMicrosBase >= (unsigned long)STEP_DELAY_US)) {
+    lastStepMicrosBase = now;
+    digitalWrite(BASE_STEP_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(BASE_STEP_PIN, LOW);
+  }
+
+  // Open-loop End Effector jogging: steps servo smoothly while joystick is held
+  unsigned long nowMs = millis();
+  if (directionE != 0 && (nowMs - lastEndEffMs >= END_EFF_STEP_MS)) {
+    lastEndEffMs = nowMs;
+    set_servo_angle(servoAngle + directionE * 2);
+  }
 }
 
 // ============================================================
@@ -379,6 +415,22 @@ void set_motor_y(int direction) {
   } else if (directionY < 0) {
     motorY->set_dir(COUNTER);
   }
+}
+
+// ============================================================
+// BASE JOINT CONTROL (open-loop direction: -1, 0, 1)
+// ============================================================
+
+void set_joint_base(int direction) {
+  directionBase = clampDirection(direction);
+  if (BASE_DIR_PIN >= 0) {
+    if (directionBase > 0) digitalWrite(BASE_DIR_PIN, HIGH);
+    else if (directionBase < 0) digitalWrite(BASE_DIR_PIN, LOW);
+  }
+}
+
+void stop_joint_base() {
+  directionBase = 0;
 }
 
 // ============================================================
@@ -429,9 +481,10 @@ void stop_motor_y() {
 void stop_all() {
   stop_motor_x();
   stop_motor_y();
+  stop_joint_base();
   stop_joint_za();
+  directionE = 0;
   pumpState = 0;
-  // servo has no "stop" concept now — it just holds position
 }
 
 // ============================================================
@@ -447,9 +500,13 @@ int get_motor_y() { return directionY; }
 
 void set_servo_angle(int angle) {
   if (angle < 0) angle = 0;
-  if (angle > 180) angle = 180;   // clamped to your 0-150 working range
+  if (angle > 180) angle = 180;
   servoAngle = angle;
   gripperServo.write(servoAngle);
+}
+
+void set_end_effector_dir(int direction) {
+  directionE = clampDirection(direction);
 }
 
 int get_servo_angle() {

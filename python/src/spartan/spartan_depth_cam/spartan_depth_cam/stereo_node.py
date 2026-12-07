@@ -7,6 +7,7 @@ Publishes (frame: stereo_optical_frame, x right / y down / z forward):
   stereo/depth_color       colormapped disparity (for quick viewing)
   stereo/points            sensor_msgs/PointCloud2, xyz + rgb, metres
 """
+import json
 import os
 import time
 
@@ -16,6 +17,7 @@ import rclpy
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
+from std_msgs.msg import String
 
 from spartan_depth_cam.utils import open_stereo
 
@@ -77,6 +79,7 @@ class StereoNode(Node):
         self.pub_il = self.create_publisher(CameraInfo, "stereo/left/camera_info", 5)
         self.pub_ir = self.create_publisher(CameraInfo, "stereo/right/camera_info", 5)
         self.pub_d = self.create_publisher(Image, "stereo/depth_color", 5)
+        self.pub_stats = self.create_publisher(String, "stereo/depth_stats", 5)
         self.pub_pc = self.create_publisher(PointCloud2, "stereo/points", 5)
         self.create_timer(0.001, self.tick)
 
@@ -127,7 +130,32 @@ class StereoNode(Node):
         vis = cv2.applyColorMap(
             cv2.convertScaleAbs(np.clip(disp, 0, self.nd), alpha=255.0 / self.nd), cv2.COLORMAP_JET)
         vis[disp <= 1.0] = 0
+
+        # Compute depth estimation summary (center target, nearest object, mean scene depth)
+        valid_mask = disp > 1.0
+        stats = {"center_m": None, "min_m": None, "mean_m": None, "ts": time.time()}
+        if np.any(valid_mask):
+            z_map = np.zeros_like(disp)
+            z_map[valid_mask] = self.f * self.B / disp[valid_mask]
+            z_valid = z_map[valid_mask & (z_map > self.zmin) & (z_map < self.zmax)]
+            if len(z_valid) > 0:
+                stats["min_m"] = round(float(np.percentile(z_valid, 5)), 3)
+                stats["mean_m"] = round(float(np.mean(z_valid)), 3)
+            cy, cx = self.h // 2, self.w // 2
+            ry, rx = max(8, self.h // 10), max(8, self.w // 10)
+            roi = z_map[cy - ry:cy + ry, cx - rx:cx + rx]
+            roi_valid = roi[(roi > self.zmin) & (roi < self.zmax)]
+            if len(roi_valid) > 0:
+                stats["center_m"] = round(float(np.median(roi_valid)), 3)
+            cv2.drawMarker(vis, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
+            if stats["center_m"] is not None:
+                cv2.putText(
+                    vis, f"Z: {stats['center_m']:.2f} m", (8, 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA,
+                )
+
         self.pub_d.publish(self.image_msg(vis, stamp))
+        self.pub_stats.publish(String(data=json.dumps(stats)))
 
         # point cloud, computed directly: Z = f*B/d
         st = self.st

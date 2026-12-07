@@ -41,10 +41,10 @@
     <!-- 3-COLUMN WORKSPACE (Exact Original Layout on Desktop & Mobile Landscape) -->
     <main class="bento-grid">
 
-      <!-- ================= PANEL 1: LOCOMOTION CONTROL ================= -->
+      <!-- ================= PANEL 1: ROVER ================= -->
       <section class="brick-card" id="panelRover" data-panel="rover">
         <div class="brick-header">
-          <span class="brick-title">Locomotion Control</span>
+          <span class="brick-title">Rover</span>
           <span class="brick-status"><span class="dot green" id="roverDot"></span><span id="roverStateTxt">Standby</span></span>
         </div>
 
@@ -57,24 +57,18 @@
           </div>
         </div>
 
-        <!-- Segmented Toggle: Either Joystick OR Buttons -->
+        <!-- Segmented Toggle: Either Joystick OR WASD Buttons -->
         <div class="control-mode-tabs">
           <button class="mode-tab active" id="tabJoy" data-mode="joystick">🕹️ Proportional Joystick</button>
           <button class="mode-tab" id="tabDpad" data-mode="dpad">⌨️ Directional Buttons (WASD)</button>
         </div>
 
         <div class="locomotion-control-stage">
-          <!-- Mode A: Proportional Joystick -->
+          <!-- Mode A: Clean Proportional Joystick -->
           <div class="sub-box active-control" id="joyContainer">
             <div class="joy-layout">
               <div class="joy-base" id="joyBase">
                 <div class="joy-stick" id="joyStick"></div>
-              </div>
-              <div class="joy-metrics-col">
-                <div class="sub-title">360° Vector Telemetry</div>
-                <div class="joy-metric-item" id="joyX">X-Axis: 0.00</div>
-                <div class="joy-metric-item" id="joyY">Y-Axis: 0.00</div>
-                <div class="joy-metric-item" id="joyDeg">Heading: 0°</div>
               </div>
             </div>
           </div>
@@ -98,62 +92,74 @@
         </div>
       </section>
 
-      <!-- ================= PANEL 2: 3-DOF KINEMATICS ================= -->
+      <!-- ================= PANEL 2: ROBOTIC ARM ================= -->
       <section class="brick-card" id="panelArm" data-panel="arm">
         <div class="brick-header">
-          <span class="brick-title">3-DOF Arm Kinematics</span>
-          <span class="brick-status"><span class="dot teal"></span><span id="armPoseTxt">Pose: Home</span></span>
+          <span class="brick-title">Robotic Arm</span>
+          <span class="brick-status"><span class="dot teal"></span><span id="armStateTxt">Open-Loop Idle</span></span>
         </div>
 
         <div class="viewport-box vp-arm">
           <canvas id="armCanvas" width="420" height="225"></canvas>
           <div class="vp-badge-overlay">
-            <span class="vp-chip" id="armPoseChip">POSE: HOME</span>
-            <span class="vp-chip" id="yawChip">BASE YAW: 90°</span>
+            <span class="vp-chip" id="armYawChip">BASE: 90°</span>
+            <span class="vp-chip" id="armShoulderChip">SHOULDER: 115°</span>
+            <span class="vp-chip" id="armGripChip">END EFF: 75°</span>
           </div>
         </div>
 
-        <!-- Quick Pose Buttons -->
-        <div class="pose-row">
-          <button class="btn-secondary" data-pose="HOME">Home</button>
-          <button class="btn-secondary" data-pose="SCAN">Scan Leaf</button>
-          <button class="btn-secondary" data-pose="SPRAY">Spray Pose</button>
-          <button class="btn-secondary" data-pose="STOW">Stow Arm</button>
-        </div>
+        <!-- Open-Loop Spring-Return Direction Joysticks -->
+        <div class="arm-controls-wrap">
+          <div class="arm-2d-joy-row">
+            <div class="arm-joy-wrap">
+              <span class="arm-axis-hint top">▲ Shoulder +</span>
+              <div class="arm-joy-mid">
+                <span class="arm-axis-hint left">◄ Base</span>
+                <div class="arm-joy-base" id="armJoyBase" title="Drag for Base (X) and Shoulder (Y) direction; releases to center">
+                  <div class="arm-joy-crosshair"></div>
+                  <div class="arm-joy-stick" id="armJoyStick"></div>
+                </div>
+                <span class="arm-axis-hint right">Base ►</span>
+              </div>
+              <span class="arm-axis-hint bottom">▼ Shoulder -</span>
+            </div>
 
-        <!-- 3-DOF Sliders -->
-        <div class="sliders-stack">
-          <div class="slider-card">
-            <div class="slider-top"><span>DOF 1 — Base Yaw</span><span class="slider-val" id="valBase">90°</span></div>
-            <input type="range" id="sliderBase" min="0" max="180" value="90" />
+            <div class="arm-dir-col">
+              <div class="sub-title">Open-Loop Direction</div>
+              <div class="arm-dir-pill"><span>Base</span><strong id="dirBaseTxt">CENTER (0.00)</strong></div>
+              <div class="arm-dir-pill"><span>Shoulder</span><strong id="dirShoulderTxt">CENTER (0.00)</strong></div>
+              <div class="arm-dir-pill"><span>End Effector</span><strong id="dirEeTxt">CENTER (0.00)</strong></div>
+            </div>
           </div>
-          <div class="slider-card">
-            <div class="slider-top"><span>DOF 2 — Shoulder Pitch</span><span class="slider-val" id="valShoulder">115°</span></div>
-            <input type="range" id="sliderShoulder" min="25" max="160" value="115" />
-          </div>
-          <div class="slider-card">
-            <div class="slider-top"><span>DOF 3 — Elbow (Camera &amp; Nozzle)</span><span class="slider-val" id="valElbow">75°</span></div>
-            <input type="range" id="sliderElbow" min="20" max="160" value="75" />
-          </div>
-        </div>
 
-        <!-- Autonomous CNN-Linked Nozzle Status -->
-        <div class="nozzle-auto-banner" id="nozzleBanner">
-          <span>Autonomous Nozzle (CNN Linked)</span>
-          <strong id="nozzleStateTxt">STANDBY • AWAITING CNN</strong>
+          <div class="ee-joy-card">
+            <div class="slider-top">
+              <span>End Effector</span>
+              <span class="slider-val" id="eeDirBadge">HOLD / 0.00</span>
+            </div>
+            <div class="ee-joy-track-row">
+              <span class="ee-end-lbl">◄ -</span>
+              <div class="ee-joy-track" id="eeJoyTrack" title="Drag Left/Right for End Effector direction; releases to center">
+                <div class="ee-joy-center-mark"></div>
+                <div class="ee-joy-knob" id="eeJoyKnob"></div>
+              </div>
+              <span class="ee-end-lbl">+ ►</span>
+            </div>
+          </div>
         </div>
       </section>
 
-      <!-- ================= PANEL 3: PLANT LEAF CNN VISION ================= -->
+      <!-- ================= PANEL 3: CAMERA ================= -->
       <section class="brick-card" id="panelCnn" data-panel="cnn">
         <div class="brick-header">
-          <span class="brick-title">Plant Leaf CNN Diagnosis</span>
-          <span class="brick-status"><span class="dot teal"></span><span>QRB2210 Edge AI</span></span>
+          <span class="brick-title">Camera</span>
+          <span class="brick-status"><span class="dot teal"></span><span id="camModeTxt">QRB2210 Vision</span></span>
         </div>
 
         <div class="cam-toolbar">
           <div class="cam-actions-left">
-            <button class="btn-secondary" id="liveFeedBtn" title="Show the live stereo camera feed">📹 Live Feed</button>
+            <button class="btn-secondary" id="liveFeedBtn" title="Show the live RGB stereo camera feed">📹 Live Feed</button>
+            <button class="btn-secondary" id="depthFeedBtn" title="Show the live stereo depth estimation feed">🌊 Depth Feed</button>
             <label class="btn-secondary" style="cursor:pointer;">
               Upload<input type="file" id="leafUpload" accept="image/*" style="display:none;" />
             </label>
@@ -165,25 +171,34 @@
           <canvas id="leafCanvas" width="420" height="180"></canvas>
           <img id="liveFeedImg" alt="Live camera feed" crossorigin="anonymous" hidden>
           <div class="feed-status" id="feedStatus" hidden>Connecting to camera…</div>
+          <div class="vp-badge-overlay vp-depth-overlay" id="depthOverlay">
+            <span class="vp-chip" id="depthCenterTxt">DIST: -- m</span>
+            <span class="vp-chip" id="depthMinTxt">MIN: -- m</span>
+          </div>
         </div>
 
         <div class="pipeline-steps">
           <div class="pipe-step" id="step1">1. Capture</div>
           <div class="pipe-step" id="step2">2. CNN Inference</div>
           <div class="pipe-step" id="step3">3. Diagnosis</div>
-          <div class="pipe-step" id="step4">4. Auto-Spray</div>
         </div>
 
         <div class="cnn-results-box">
           <div class="cnn-grid">
             <div class="gauge-wrap">
-              <svg width="78" height="78" viewBox="0 0 80 80">
+              <svg width="74" height="74" viewBox="0 0 80 80">
                 <circle class="gauge-track" cx="40" cy="40" r="32" stroke-width="7" fill="none" />
                 <circle id="confArc" cx="40" cy="40" r="32" stroke="#00B5BC" stroke-width="7" fill="none"
                   stroke-dasharray="201" stroke-dashoffset="201" stroke-linecap="round" transform="rotate(-90 40 40)" />
                 <text id="confPctTxt" class="gauge-text" x="40" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="14" font-weight="600">--%</text>
               </svg>
               <span id="diseaseNameTxt" class="disease-label">AWAITING SCAN</span>
+            </div>
+            <div class="depth-metrics-col">
+              <div class="sub-title">Stereo Depth Estimation</div>
+              <div class="depth-metric-row"><span>Center Target</span><strong id="depthStatCenter">-- m</strong></div>
+              <div class="depth-metric-row"><span>Nearest Object</span><strong id="depthStatMin">-- m</strong></div>
+              <div class="depth-metric-row"><span>Scene Mean</span><strong id="depthStatMean">-- m</strong></div>
             </div>
           </div>
         </div>
@@ -200,9 +215,6 @@
       </div>
 
       <div class="sb-center">
-        <span class="sb-item sb-gps" title="Live NEO-6M GPS Coordinates">
-          📍 <strong id="gpsLatTxt">LAT: 17.0542° N</strong> &nbsp; <strong id="gpsLonTxt">LON: 74.2638° E</strong>
-        </span>
         <span class="sb-item" title="GPS satellites in use">🛰️ <span id="satTxt">0</span></span>
         <button class="sb-item sb-res-btn" id="navBtn" title="Heading, attitude &amp; GPS details">🧭 <span id="hdgTxt">--°</span></button>
         <span class="sb-divider">|</span>
