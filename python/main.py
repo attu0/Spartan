@@ -5,6 +5,7 @@ import datetime
 import json
 import math
 import os
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import psutil
@@ -399,6 +400,61 @@ def on_get_samples(resource: str, start: str, aggr_window: str):
 
 
 web_ui.expose_api("GET", "/get_samples/{resource}/{start}/{aggr_window}", on_get_samples)
+
+
+def on_get_network_info():
+    """Return the live active LAN/Wi-Fi IPv4 address (excluding Docker/virtual/down interfaces)."""
+    hostname = socket.gethostname()
+    route_ip = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("1.1.1.1", 80))
+            route_ip = s.getsockname()[0]
+    except Exception:
+        pass
+
+    virtual_prefixes = ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg")
+    candidates = []
+    try:
+        stats = psutil.net_if_stats()
+        for iface, addrs in psutil.net_if_addrs().items():
+            if iface.startswith(virtual_prefixes):
+                continue
+            st = stats.get(iface)
+            if st is not None and not st.isup:
+                continue
+            for addr in addrs:
+                ip = addr.address
+                if addr.family != socket.AF_INET:
+                    continue
+                if ip.startswith("127.") or ip.startswith("169.254."):
+                    continue
+                is_wifi = iface.startswith(("wl", "wifi"))
+                is_route = (ip == route_ip)
+                # Priority: active Wi-Fi + default route -> active Wi-Fi -> default route -> Ethernet
+                rank = (0 if is_wifi else 1, 0 if is_route else 1, iface)
+                candidates.append((rank, iface, ip))
+    except Exception:
+        pass
+
+    candidates.sort(key=lambda item: item[0])
+    if candidates:
+        _, iface, ip = candidates[0]
+    elif route_ip and not route_ip.startswith("127."):
+        iface, ip = "route", route_ip
+    else:
+        iface, ip = "offline", "127.0.0.1"
+
+    return {
+        "ip": ip,
+        "interface": iface,
+        "hostname": hostname,
+        "all": [{"iface": c[1], "ip": c[2]} for c in candidates],
+        "ts": time.time(),
+    }
+
+
+web_ui.expose_api("GET", "/network_info", on_get_network_info)
 
 
 def resources_loop():

@@ -152,8 +152,6 @@
       }
       if (!isSimMode && t.rpm) {
         roverState.rpmL = t.rpm[0]; roverState.rpmR = t.rpm[1];
-        document.getElementById('rpmLeftTxt').textContent = `L: ${Math.round(t.rpm[0])} RPM`;
-        document.getElementById('rpmRightTxt').textContent = `R: ${Math.round(t.rpm[1])} RPM`;
       }
     });
     socket.on('log', m => logSerial(m));
@@ -198,8 +196,6 @@
       roverState.dir = 'STOP'; roverState.vx = 0; roverState.vy = 0;
       roverState.rpmL = 0; roverState.rpmR = 0;
       document.getElementById('roverStateTxt').textContent = 'Standby';
-      document.getElementById('rpmLeftTxt').textContent = 'L: 0 RPM';
-      document.getElementById('rpmRightTxt').textContent = 'R: 0 RPM';
       document.getElementById('roverVecTxt').textContent = 'Idle';
     }
 
@@ -215,8 +211,6 @@
       else                         { roverState.rpmL = 0; roverState.rpmR = 0; roverState.vx = 0; roverState.vy = 0; }
 
       document.getElementById('roverStateTxt').textContent = dir === 'STOP' ? 'Standby' : dir;
-      document.getElementById('rpmLeftTxt').textContent = `L: ${roverState.rpmL} RPM`;
-      document.getElementById('rpmRightTxt').textContent = `R: ${roverState.rpmR} RPM`;
       document.getElementById('roverVecTxt').textContent = dir === 'STOP' ? 'Idle' : dir;
       setDriveCmd(lin, ang);
     }
@@ -300,8 +294,6 @@
       roverState.dir = Math.hypot(nx, ny) > 0.1 ? 'JOYSTICK' : 'STOP';
 
       document.getElementById('roverStateTxt').textContent = roverState.dir;
-      document.getElementById('rpmLeftTxt').textContent = `L: ${roverState.rpmL} RPM`;
-      document.getElementById('rpmRightTxt').textContent = `R: ${roverState.rpmR} RPM`;
       document.getElementById('roverVecTxt').textContent = `VEC: ${nx}, ${ny}`;
       setDriveCmd(ny, -nx);   // linear = forward, angular = left
     }
@@ -323,50 +315,29 @@
     window.addEventListener('pointerup', resetJoystick);
     window.addEventListener('pointercancel', resetJoystick);
 
-    // ==================== PANEL 2: ROBOTIC ARM (OPEN-LOOP SPRING-RETURN JOYSTICKS) ====================
-    const armJoyBase = document.getElementById('armJoyBase');
-    const armJoyStick = document.getElementById('armJoyStick');
-    const eeJoyTrack = document.getElementById('eeJoyTrack');
-    const eeJoyKnob = document.getElementById('eeJoyKnob');
-    let armJoyDragging = false;
-    let eeJoyDragging = false;
+    // ==================== PANEL 2: ROBOTIC ARM (3-DOF SPRING-RETURN SLIDERS) ====================
+    const ARM_SLIDERS = [
+      { key: 'base',        trackId: 'baseJoyTrack',     knobId: 'baseJoyKnob',     txtId: 'dirBaseTxt',     pos: 'RIGHT', neg: 'LEFT' },
+      { key: 'shoulder',    trackId: 'shoulderJoyTrack', knobId: 'shoulderJoyKnob', txtId: 'dirShoulderTxt', pos: 'UP',    neg: 'DOWN' },
+      { key: 'endEffector', trackId: 'eeJoyTrack',       knobId: 'eeJoyKnob',       txtId: 'dirEeTxt',       pos: 'UP',    neg: 'DOWN' },
+    ];
+    let activeArmSlider = null;
     let armTimer = null;
 
     function pushArmDir() {
       if (isConnected) socket.emit('arm_dir', armDir);
     }
 
-    function formatDirLabel(val, posTxt, negTxt) {
-      if (val > ARM_DEADBAND) return `${posTxt} +${val.toFixed(2)}`;
-      if (val < -ARM_DEADBAND) return `${negTxt} ${val.toFixed(2)}`;
-      return 'CENTER (0.00)';
-    }
-
     function updateArmDirUI() {
-      const bEl = document.getElementById('dirBaseTxt');
-      const sEl = document.getElementById('dirShoulderTxt');
-      const eEl = document.getElementById('dirEeTxt');
-      const eeBadge = document.getElementById('eeDirBadge');
-      const stateEl = document.getElementById('armStateTxt');
-
-      bEl.textContent = formatDirLabel(armDir.base, 'RIGHT', 'LEFT');
-      sEl.textContent = formatDirLabel(armDir.shoulder, 'UP', 'DOWN');
-      eEl.textContent = formatDirLabel(armDir.endEffector, 'CLOSE', 'OPEN');
-
-      bEl.classList.toggle('active', Math.abs(armDir.base) > ARM_DEADBAND);
-      sEl.classList.toggle('active', Math.abs(armDir.shoulder) > ARM_DEADBAND);
-      eEl.classList.toggle('active', Math.abs(armDir.endEffector) > ARM_DEADBAND);
-
-      if (Math.abs(armDir.endEffector) > ARM_DEADBAND) {
-        eeBadge.textContent = `${armDir.endEffector > 0 ? 'CLOSE' : 'OPEN'} / ${armDir.endEffector.toFixed(2)}`;
-      } else {
-        eeBadge.textContent = 'HOLD / 0.00';
-      }
-
-      const active = Math.abs(armDir.base) > ARM_DEADBAND ||
-                     Math.abs(armDir.shoulder) > ARM_DEADBAND ||
-                     Math.abs(armDir.endEffector) > ARM_DEADBAND;
-      stateEl.textContent = active ? 'Moving (Open-Loop)' : 'Open-Loop Idle';
+      ARM_SLIDERS.forEach(({ key, txtId, pos, neg }) => {
+        const val = armDir[key];
+        const el = document.getElementById(txtId);
+        const isActive = Math.abs(val) > ARM_DEADBAND;
+        el.classList.toggle('active', isActive);
+        if (val > ARM_DEADBAND) el.textContent = `${pos} / +${val.toFixed(2)}`;
+        else if (val < -ARM_DEADBAND) el.textContent = `${neg} / ${val.toFixed(2)}`;
+        else el.textContent = 'HOLD / 0.00';
+      });
     }
 
     function syncArmStream() {
@@ -378,91 +349,54 @@
     }
 
     function stopArmLocal() {
-      armJoyDragging = false;
-      eeJoyDragging = false;
-      armJoyStick.classList.remove('dragging');
-      eeJoyKnob.classList.remove('dragging');
-      armJoyStick.style.transform = 'translate(0px, 0px)';
-      eeJoyKnob.style.transform = 'translateX(0px)';
-      armDir = { base: 0, shoulder: 0, endEffector: 0 };
+      activeArmSlider = null;
+      ARM_SLIDERS.forEach(({ key, knobId }) => {
+        const knob = document.getElementById(knobId);
+        knob.classList.remove('dragging');
+        knob.style.transform = 'translateX(0px)';
+        armDir[key] = 0;
+      });
       syncArmStream();
     }
 
-    function handleArmJoyMove(clientX, clientY) {
-      if (!armJoyDragging) return;
+    function handleArmSliderMove(clientX) {
+      if (!activeArmSlider) return;
       if (!requireActiveHardware()) { stopArmLocal(); return; }
-      const rect = armJoyBase.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const maxR = rect.width * 0.34;
-      let dx = clientX - cx;
-      let dy = clientY - cy;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxR) {
-        dx = (dx / dist) * maxR;
-        dy = (dy / dist) * maxR;
-      }
-      armJoyStick.style.transform = `translate(${dx}px, ${dy}px)`;
-      const nx = +(dx / maxR).toFixed(2);
-      const ny = +(-dy / maxR).toFixed(2);
-      armDir.base = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
-      armDir.shoulder = Math.abs(ny) < ARM_DEADBAND ? 0 : ny;
-      syncArmStream();
-    }
-
-    function resetArmJoystick() {
-      if (!armJoyDragging) return;
-      armJoyDragging = false;
-      armJoyStick.classList.remove('dragging');
-      armJoyStick.style.transform = 'translate(0px, 0px)';
-      armDir.base = 0;
-      armDir.shoulder = 0;
-      syncArmStream();
-    }
-
-    armJoyBase.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      if (armJoyBase.setPointerCapture) armJoyBase.setPointerCapture(e.pointerId);
-      armJoyDragging = true;
-      armJoyStick.classList.add('dragging');
-      handleArmJoyMove(e.clientX, e.clientY);
-    });
-    window.addEventListener('pointermove', (e) => handleArmJoyMove(e.clientX, e.clientY));
-    window.addEventListener('pointerup', resetArmJoystick);
-    window.addEventListener('pointercancel', resetArmJoystick);
-
-    function handleEeJoyMove(clientX) {
-      if (!eeJoyDragging) return;
-      if (!requireActiveHardware()) { stopArmLocal(); return; }
-      const rect = eeJoyTrack.getBoundingClientRect();
+      const { key, track, knob } = activeArmSlider;
+      const rect = track.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
       const maxX = Math.max(20, rect.width / 2 - 18);
-      let dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
-      eeJoyKnob.style.transform = `translateX(${dx}px)`;
+      const dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
+      knob.style.transform = `translateX(${dx}px)`;
       const nx = +(dx / maxX).toFixed(2);
-      armDir.endEffector = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
+      armDir[key] = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
       syncArmStream();
     }
 
-    function resetEeJoystick() {
-      if (!eeJoyDragging) return;
-      eeJoyDragging = false;
-      eeJoyKnob.classList.remove('dragging');
-      eeJoyKnob.style.transform = 'translateX(0px)';
-      armDir.endEffector = 0;
+    function resetArmSlider() {
+      if (!activeArmSlider) return;
+      const { key, knob } = activeArmSlider;
+      activeArmSlider = null;
+      knob.classList.remove('dragging');
+      knob.style.transform = 'translateX(0px)';
+      armDir[key] = 0;
       syncArmStream();
     }
 
-    eeJoyTrack.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      if (eeJoyTrack.setPointerCapture) eeJoyTrack.setPointerCapture(e.pointerId);
-      eeJoyDragging = true;
-      eeJoyKnob.classList.add('dragging');
-      handleEeJoyMove(e.clientX);
+    ARM_SLIDERS.forEach(({ key, trackId, knobId }) => {
+      const track = document.getElementById(trackId);
+      const knob = document.getElementById(knobId);
+      track.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (track.setPointerCapture) track.setPointerCapture(e.pointerId);
+        activeArmSlider = { key, track, knob };
+        knob.classList.add('dragging');
+        handleArmSliderMove(e.clientX);
+      });
     });
-    window.addEventListener('pointermove', (e) => handleEeJoyMove(e.clientX));
-    window.addEventListener('pointerup', resetEeJoystick);
-    window.addEventListener('pointercancel', resetEeJoystick);
+    window.addEventListener('pointermove', (e) => handleArmSliderMove(e.clientX));
+    window.addEventListener('pointerup', resetArmSlider);
+    window.addEventListener('pointercancel', resetArmSlider);
 
     window.addEventListener('blur', () => { if (armTimer) stopArmLocal(); });
     document.addEventListener('visibilitychange', () => { if (document.hidden && armTimer) stopArmLocal(); });
@@ -489,9 +423,6 @@
       const fmtM = v => (typeof v === 'number' && Number.isFinite(v)) ? `${v.toFixed(2)} m` : '-- m';
       document.getElementById('depthCenterTxt').textContent = `DIST: ${fmtM(depthStats.center_m)}`;
       document.getElementById('depthMinTxt').textContent = `MIN: ${fmtM(depthStats.min_m)}`;
-      document.getElementById('depthStatCenter').textContent = fmtM(depthStats.center_m);
-      document.getElementById('depthStatMin').textContent = fmtM(depthStats.min_m);
-      document.getElementById('depthStatMean').textContent = fmtM(depthStats.mean_m);
     }
 
     async function pollDepthStats() {
@@ -603,6 +534,104 @@
       img.src = URL.createObjectURL(file);
     });
 
+    // ---- Scan Report Log & Google Sheets CSV Export ----
+    const LOG_STORAGE_KEY = 'spartan_scan_log_v1';
+    let scanLog = [];
+    let lastScanSource = 'sim';
+    try {
+      const saved = JSON.parse(localStorage.getItem(LOG_STORAGE_KEY) || '[]');
+      if (Array.isArray(saved)) scanLog = saved;
+    } catch (e) { scanLog = []; }
+
+    const logModal = document.getElementById('logModal');
+    const scanLogBody = document.getElementById('scanLogBody');
+    const scanLogCount = document.getElementById('scanLogCount');
+
+    function saveScanLog() {
+      try { localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(scanLog)); } catch (e) {}
+    }
+
+    function renderScanLog() {
+      scanLogCount.textContent = String(scanLog.length);
+      if (!scanLog.length) {
+        scanLogBody.innerHTML = '<tr><td colspan="7" class="log-empty">No scans logged yet. Click Scan Leaf (CNN) to record entries.</td></tr>';
+        return;
+      }
+      scanLogBody.innerHTML = scanLog.map(row => {
+        const latStr = row.lat != null ? Number(row.lat).toFixed(5) : '--';
+        const lonStr = row.lon != null ? Number(row.lon).toFixed(5) : '--';
+        const depStr = row.depthCenter != null ? `${Number(row.depthCenter).toFixed(2)} m` : '--';
+        return `<tr>
+          <td><strong>${row.id}</strong></td>
+          <td>${row.timeShort}</td>
+          <td>${latStr}</td>
+          <td>${lonStr}</td>
+          <td>${row.diagnosis}</td>
+          <td>${Math.round(row.conf)}%</td>
+          <td>${depStr}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function csvEsc(v) {
+      const s = v == null ? '' : String(v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+
+    function downloadScanReportCSV() {
+      if (!scanLog.length) {
+        logSerial('Scan report empty — run Scan Leaf (CNN) first');
+        return;
+      }
+      const header = ['Image', 'Timestamp', 'Latitude', 'Longitude', 'Satellites', 'Heading_Deg', 'Diagnosis', 'Confidence_Pct', 'Center_Depth_m', 'Nearest_Depth_m', 'Source'];
+      const lines = [header.join(',')];
+      scanLog.forEach(r => {
+        lines.push([
+          r.id,
+          r.timestamp,
+          r.lat != null ? Number(r.lat).toFixed(6) : '',
+          r.lon != null ? Number(r.lon).toFixed(6) : '',
+          r.sats != null ? r.sats : '',
+          r.heading != null ? Math.round(r.heading) : '',
+          r.diagnosis,
+          Math.round(r.conf * 10) / 10,
+          r.depthCenter != null ? Number(r.depthCenter).toFixed(3) : '',
+          r.depthMin != null ? Number(r.depthMin).toFixed(3) : '',
+          r.source || ''
+        ].map(csvEsc).join(','));
+      });
+      const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      a.href = url;
+      a.download = `spartan_scan_report_${stamp}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      logSerial(`Downloaded Sheets CSV report (${scanLog.length} scans)`);
+    }
+
+    document.getElementById('downloadReportBtn').addEventListener('click', downloadScanReportCSV);
+    document.getElementById('logDownloadBtn').addEventListener('click', downloadScanReportCSV);
+    document.getElementById('openLogBtn').addEventListener('click', () => {
+      renderScanLog();
+      logModal.classList.add('show');
+      logModal.setAttribute('aria-hidden', 'false');
+    });
+    const closeLogModal = () => { logModal.classList.remove('show'); logModal.setAttribute('aria-hidden', 'true'); };
+    document.getElementById('logClose').addEventListener('click', closeLogModal);
+    logModal.addEventListener('click', e => { if (e.target === logModal) closeLogModal(); });
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') closeLogModal(); });
+    document.getElementById('logClearBtn').addEventListener('click', () => {
+      scanLog = [];
+      saveScanLog();
+      renderScanLog();
+      logSerial('Scan report log cleared');
+    });
+    renderScanLog();
+
     function setPipelineStep(step) {
       [1, 2, 3].forEach(n => {
         document.getElementById(`step${n}`).classList.toggle('active', n <= step);
@@ -617,7 +646,6 @@
       detectedBBox = res.bbox;
       detectedTitle = res.title || '';
       scanLaserY = -1;
-      if (!isConnected) document.getElementById('cpuTxt').textContent = '7%';
 
       document.getElementById('confPctTxt').textContent = `${Math.round(res.conf)}%`;
       const offset = 201 - (201 * res.conf) / 100;
@@ -626,7 +654,27 @@
       arc.style.stroke = res.sprayMs > 0 ? '#F59E0B' : '#10B981';
 
       document.getElementById('diseaseNameTxt').textContent = res.title.toUpperCase();
-      logSerial(`CNN Diagnosis: ${res.title} (${res.conf}%)`);
+
+      const navSnap = window.__spartanNav ? window.__spartanNav() : null;
+      const now = new Date();
+      const entry = {
+        id: `img${scanLog.length + 1}`,
+        timestamp: now.toISOString(),
+        timeShort: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        lat: navSnap && navSnap.lat != null ? navSnap.lat : (isSimMode ? roverState.lat : null),
+        lon: navSnap && navSnap.lon != null ? navSnap.lon : (isSimMode ? roverState.lon : null),
+        sats: navSnap ? navSnap.sats : null,
+        heading: navSnap ? navSnap.heading : null,
+        diagnosis: res.title,
+        conf: res.conf,
+        depthCenter: depthStats.center_m,
+        depthMin: depthStats.min_m,
+        source: lastScanSource
+      };
+      scanLog.push(entry);
+      saveScanLog();
+      renderScanLog();
+      logSerial(`Logged ${entry.id}: ${res.title} (${res.conf}%)`);
     }
 
     document.getElementById('scanLeafBtn').addEventListener('click', () => {
@@ -634,7 +682,6 @@
       detectedBBox = null;
       scanLaserY = 0;
       setPipelineStep(1);
-      if (!isConnected) document.getElementById('cpuTxt').textContent = '44%';
 
       setTimeout(() => setPipelineStep(2), 400);
       if (isConnected && !isSimMode) {
@@ -650,10 +697,12 @@
             source = frameSrc === feedImg ? 'live_feed' : 'upload';
           } catch (e) { image = null; }
         }
+        lastScanSource = source;
         socket.emit('cnn_predict', { source, sample: null, image });
       } else {
         if (feedMode === 'depth') setFeedMode('off');
         startDepthPolling();
+        lastScanSource = uploadedLeafImg ? 'upload' : 'sim';
         currentLeafSample = SIM_ORDER[simIdx++ % SIM_ORDER.length];
         setTimeout(() => applyCNNResult(LEAF_SAMPLES[currentLeafSample]), 1150);
       }
@@ -746,12 +795,8 @@
       if (isConnected || isSimMode) {
         armCur.base = (armCur.base + armDir.base * 1.8 + 360) % 360;
         armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.25));
-        armCur.endEffector = Math.max(10, Math.min(170, armCur.endEffector + armDir.endEffector * 1.6));
+        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.5));
       }
-
-      document.getElementById('armYawChip').textContent = `BASE: ${Math.round(armCur.base)}°`;
-      document.getElementById('armShoulderChip').textContent = `SHOULDER: ${Math.round(armCur.shoulder)}°`;
-      document.getElementById('armGripChip').textContent = `END EFF: ${Math.round(armCur.endEffector)}°`;
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
 
@@ -819,15 +864,16 @@
       aCtx.lineTo(baseX + cosY * 30, baseY - 2 - sinY * 8);
       aCtx.stroke();
 
-      // Shoulder & Forearm kinematics projected by Base Yaw
+      // Shoulder & End Effector (3rd DOF) kinematics projected by Base Yaw
       const L1 = 70, L2 = 60;
       const shRad = (armCur.shoulder * Math.PI) / 180;
       const r1 = Math.cos(shRad) * L1;
       const z1 = Math.sin(shRad) * L1;
 
-      const elPitch = shRad - (72 * Math.PI) / 180;
-      const r2 = r1 + Math.cos(elPitch) * L2;
-      const z2 = z1 + Math.sin(elPitch) * L2;
+      // End Effector joint pitches relative to the shoulder link (no gripper)
+      const eePitch = shRad - ((165 - armCur.endEffector) * Math.PI) / 180;
+      const r2 = r1 + Math.cos(eePitch) * L2;
+      const z2 = z1 + Math.sin(eePitch) * L2;
 
       const proj = (r, z) => [
         baseX + r * cosY,
@@ -871,15 +917,14 @@
         aCtx.stroke();
       });
 
-      // End Effector + Stereo Camera Head
+      // End Effector Stereo Camera Mount (3-DOF tip, no gripper)
       const screenAngle = Math.atan2(j2y - j1y, j2x - j1x);
-      const jawOpen = ((180 - armCur.endEffector) / 180) * 0.45 + 0.1;
       aCtx.save();
       aCtx.translate(j2x, j2y);
       aCtx.rotate(screenAngle);
 
       // Stereo camera FOV cone
-      aCtx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      aCtx.fillStyle = 'rgba(56, 189, 248, 0.16)';
       aCtx.beginPath();
       aCtx.moveTo(10, -4);
       aCtx.lineTo(54, -20);
@@ -887,24 +932,20 @@
       aCtx.closePath();
       aCtx.fill();
 
-      // Camera / wrist body
+      // Stereo camera bar mounted at the 3rd joint tip
       aCtx.fillStyle = '#0F172A';
       aCtx.strokeStyle = '#00B5BC';
       aCtx.lineWidth = 2;
       aCtx.beginPath();
-      aCtx.roundRect(-7, -8, 18, 16, 4);
+      aCtx.roundRect(-6, -9, 18, 18, 4);
       aCtx.fill();
       aCtx.stroke();
 
-      // Articulated End Effector jaws
-      aCtx.strokeStyle = '#F59E0B';
-      aCtx.lineWidth = 2.5;
+      aCtx.fillStyle = '#38BDF8';
       aCtx.beginPath();
-      aCtx.moveTo(11, -3);
-      aCtx.lineTo(22, -3 - jawOpen * 16);
-      aCtx.moveTo(11, 3);
-      aCtx.lineTo(22, 3 + jawOpen * 16);
-      aCtx.stroke();
+      aCtx.arc(12, -4, 2.2, 0, Math.PI * 2);
+      aCtx.arc(12, 4, 2.2, 0, Math.PI * 2);
+      aCtx.fill();
 
       aCtx.restore();
       aCtx.restore();
@@ -1115,7 +1156,8 @@
   }
   socket.on('cpu_usage', m => {
     pushLive(charts.cpu, m);
-    if (m && m.value != null) document.getElementById('cpuTxt').textContent = `${Math.round(m.value)}%`;
+    const cpuEl = document.getElementById('cpuTxt');
+    if (cpuEl && m && m.value != null) cpuEl.textContent = `${Math.round(m.value)}%`;
     liveTick();
   });
   socket.on('memory_usage', m => {
@@ -1279,6 +1321,11 @@
   function render() {
     const live = imuLive(), h = heading();
     $('hdgTxt').textContent = live ? `${Math.round(h) % 360}° ${cardinal(h)}` : '--°';
+    const joyRing = $('joyCompassRing');
+    if (joyRing) {
+      joyRing.classList.toggle('live', live);
+      joyRing.style.transform = `rotate(${live ? -h : 0}deg)`;
+    }
     $('navLiveDot').classList.toggle('flash', live || gpsLive());
     if (!isOpen()) return;
 
@@ -1337,6 +1384,17 @@
     render();
   }, 100);
 
+  // Expose live GPS + IMU heading snapshot for the Scan Report Log
+  window.__spartanNav = () => {
+    const gLive = gpsLive() && nav.gps.fix;
+    return {
+      lat: gLive ? nav.gps.lat : null,
+      lon: gLive ? nav.gps.lon : null,
+      sats: gpsLive() ? nav.gps.sats : null,
+      heading: imuLive() ? heading() : null,
+    };
+  };
+
   // ---- open / close ----
   const open = () => { modal.classList.add('show'); modal.setAttribute('aria-hidden', 'false'); requestAnimationFrame(render); };
   const close = () => { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); };
@@ -1347,4 +1405,82 @@
   window.addEventListener('resize', () => { if (isOpen()) render(); });
   new MutationObserver(() => { if (isOpen()) render(); })
     .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+})();
+
+// ==================== WI-FI / IP ADDRESS POPUP ====================
+(function () {
+  const modal = document.getElementById('wifiModal');
+  const ipEl = document.getElementById('wifiIpTxt');
+  const hostEl = document.getElementById('wifiHostTxt');
+  const ifaceEl = document.getElementById('wifiIfaceTxt');
+  const urlEl = document.getElementById('wifiUrlTxt');
+  const hintEl = document.getElementById('wifiHint');
+  const copyBtn = document.getElementById('wifiCopyBtn');
+  let currentIp = '';
+  let wifiPoll = null;
+
+  async function refreshWifiInfo() {
+    urlEl.textContent = location.origin || location.hostname || 'localhost';
+    try {
+      const r = await fetch(`/network_info?t=${Date.now()}`, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      currentIp = d.ip || location.hostname || '127.0.0.1';
+      ipEl.textContent = currentIp;
+      hostEl.textContent = d.hostname || location.hostname || '--';
+      const extra = Array.isArray(d.all) && d.all.length > 1
+        ? ` (${d.all.map(a => `${a.iface}: ${a.ip}`).join(', ')})`
+        : '';
+      ifaceEl.textContent = (d.interface || '--') + extra;
+      hintEl.textContent = `Live IP from UNO Q (updated ${new Date().toLocaleTimeString()}).`;
+    } catch (e) {
+      currentIp = location.hostname || '127.0.0.1';
+      ipEl.textContent = currentIp;
+      hostEl.textContent = location.hostname || 'local';
+      ifaceEl.textContent = isSimMode ? 'Simulated / Browser Host' : 'Browser Host (UNO Q offline)';
+      hintEl.textContent = isConnected ? 'Could not fetch /network_info; showing browser host.' : 'Offline — showing current browser host.';
+    }
+  }
+
+  const open = () => {
+    modal.classList.add('show');
+    modal.setAttribute('aria-hidden', 'false');
+    hintEl.textContent = 'Querying UNO Q network interface…';
+    refreshWifiInfo();
+    clearInterval(wifiPoll);
+    wifiPoll = setInterval(refreshWifiInfo, 2000);
+  };
+  const close = () => {
+    modal.classList.remove('show');
+    modal.setAttribute('aria-hidden', 'true');
+    clearInterval(wifiPoll);
+    wifiPoll = null;
+  };
+
+  document.getElementById('wifiBtn').addEventListener('click', open);
+  document.getElementById('wifiClose').addEventListener('click', close);
+  modal.addEventListener('click', e => { if (e.target === modal) close(); });
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+
+  copyBtn.addEventListener('click', async () => {
+    if (!currentIp) return;
+    try {
+      await navigator.clipboard.writeText(currentIp);
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => { copyBtn.textContent = 'Copy IP'; }, 1500);
+    } catch (e) {
+      hintEl.textContent = `Copy manually: ${currentIp}`;
+    }
+  });
+})();
+
+// ==================== LIVE FOOTER CLOCK ====================
+(function () {
+  const el = document.getElementById('liveTimeTxt');
+  if (!el) return;
+  function tickClock() {
+    el.textContent = `🕒 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+  }
+  tickClock();
+  setInterval(tickClock, 1000);
 })();

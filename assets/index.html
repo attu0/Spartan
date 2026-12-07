@@ -51,9 +51,7 @@
         <div class="viewport-box vp-rover">
           <canvas id="roverCanvas" width="420" height="175"></canvas>
           <div class="vp-badge-overlay">
-            <span class="vp-chip" id="rpmLeftTxt">L: 0 RPM</span>
             <span class="vp-chip" id="roverVecTxt">Idle</span>
-            <span class="vp-chip" id="rpmRightTxt">R: 0 RPM</span>
           </div>
         </div>
 
@@ -64,10 +62,16 @@
         </div>
 
         <div class="locomotion-control-stage">
-          <!-- Mode A: Clean Proportional Joystick -->
+          <!-- Mode A: Clean Proportional Joystick with Minimalist IMU North Compass -->
           <div class="sub-box active-control" id="joyContainer">
             <div class="joy-layout">
               <div class="joy-base" id="joyBase">
+                <div class="joy-compass-ring" id="joyCompassRing" title="IMU North Compass">
+                  <span class="joy-compass-n">N</span>
+                  <span class="joy-compass-tick e"></span>
+                  <span class="joy-compass-tick s"></span>
+                  <span class="joy-compass-tick w"></span>
+                </div>
                 <div class="joy-stick" id="joyStick"></div>
               </div>
             </div>
@@ -96,50 +100,52 @@
       <section class="brick-card" id="panelArm" data-panel="arm">
         <div class="brick-header">
           <span class="brick-title">Robotic Arm</span>
-          <span class="brick-status"><span class="dot teal"></span><span id="armStateTxt">Open-Loop Idle</span></span>
         </div>
 
         <div class="viewport-box vp-arm">
           <canvas id="armCanvas" width="420" height="225"></canvas>
-          <div class="vp-badge-overlay">
-            <span class="vp-chip" id="armYawChip">BASE: 90°</span>
-            <span class="vp-chip" id="armShoulderChip">SHOULDER: 115°</span>
-            <span class="vp-chip" id="armGripChip">END EFF: 75°</span>
-          </div>
         </div>
 
-        <!-- Open-Loop Spring-Return Direction Joysticks -->
+        <!-- 3-DOF Open-Loop Spring-Return Direction Sliders -->
         <div class="arm-controls-wrap">
-          <div class="arm-2d-joy-row">
-            <div class="arm-joy-wrap">
-              <span class="arm-axis-hint top">▲ Shoulder +</span>
-              <div class="arm-joy-mid">
-                <span class="arm-axis-hint left">◄ Base</span>
-                <div class="arm-joy-base" id="armJoyBase" title="Drag for Base (X) and Shoulder (Y) direction; releases to center">
-                  <div class="arm-joy-crosshair"></div>
-                  <div class="arm-joy-stick" id="armJoyStick"></div>
-                </div>
-                <span class="arm-axis-hint right">Base ►</span>
-              </div>
-              <span class="arm-axis-hint bottom">▼ Shoulder -</span>
+          <div class="ee-joy-card">
+            <div class="slider-top">
+              <span>Base</span>
+              <span class="slider-val" id="dirBaseTxt">HOLD / 0.00</span>
             </div>
+            <div class="ee-joy-track-row">
+              <span class="ee-end-lbl">◄ -</span>
+              <div class="ee-joy-track" id="baseJoyTrack" data-axis="base" title="Drag Left/Right for Base yaw direction; releases to center">
+                <div class="ee-joy-center-mark"></div>
+                <div class="ee-joy-knob" id="baseJoyKnob"></div>
+              </div>
+              <span class="ee-end-lbl">+ ►</span>
+            </div>
+          </div>
 
-            <div class="arm-dir-col">
-              <div class="sub-title">Open-Loop Direction</div>
-              <div class="arm-dir-pill"><span>Base</span><strong id="dirBaseTxt">CENTER (0.00)</strong></div>
-              <div class="arm-dir-pill"><span>Shoulder</span><strong id="dirShoulderTxt">CENTER (0.00)</strong></div>
-              <div class="arm-dir-pill"><span>End Effector</span><strong id="dirEeTxt">CENTER (0.00)</strong></div>
+          <div class="ee-joy-card">
+            <div class="slider-top">
+              <span>Shoulder</span>
+              <span class="slider-val" id="dirShoulderTxt">HOLD / 0.00</span>
+            </div>
+            <div class="ee-joy-track-row">
+              <span class="ee-end-lbl">◄ -</span>
+              <div class="ee-joy-track" id="shoulderJoyTrack" data-axis="shoulder" title="Drag Left/Right for Shoulder direction; releases to center">
+                <div class="ee-joy-center-mark"></div>
+                <div class="ee-joy-knob" id="shoulderJoyKnob"></div>
+              </div>
+              <span class="ee-end-lbl">+ ►</span>
             </div>
           </div>
 
           <div class="ee-joy-card">
             <div class="slider-top">
               <span>End Effector</span>
-              <span class="slider-val" id="eeDirBadge">HOLD / 0.00</span>
+              <span class="slider-val" id="dirEeTxt">HOLD / 0.00</span>
             </div>
             <div class="ee-joy-track-row">
               <span class="ee-end-lbl">◄ -</span>
-              <div class="ee-joy-track" id="eeJoyTrack" title="Drag Left/Right for End Effector direction; releases to center">
+              <div class="ee-joy-track" id="eeJoyTrack" data-axis="endEffector" title="Drag Left/Right for End Effector joint direction; releases to center">
                 <div class="ee-joy-center-mark"></div>
                 <div class="ee-joy-knob" id="eeJoyKnob"></div>
               </div>
@@ -194,11 +200,10 @@
               </svg>
               <span id="diseaseNameTxt" class="disease-label">AWAITING SCAN</span>
             </div>
-            <div class="depth-metrics-col">
-              <div class="sub-title">Stereo Depth Estimation</div>
-              <div class="depth-metric-row"><span>Center Target</span><strong id="depthStatCenter">-- m</strong></div>
-              <div class="depth-metric-row"><span>Nearest Object</span><strong id="depthStatMin">-- m</strong></div>
-              <div class="depth-metric-row"><span>Scene Mean</span><strong id="depthStatMean">-- m</strong></div>
+            <div class="report-actions-col">
+              <div class="sub-title">Scan Report (Sheets)</div>
+              <button class="btn-secondary report-btn" id="downloadReportBtn" title="Download scan report as CSV (Google Sheets / Excel)">📥 Download CSV</button>
+              <button class="btn-secondary report-btn" id="openLogBtn" title="View logged scans with coordinates &amp; diagnosis">📋 Log (<span id="scanLogCount">0</span>)</button>
             </div>
           </div>
         </div>
@@ -216,16 +221,22 @@
 
       <div class="sb-center">
         <span class="sb-item" title="GPS satellites in use">🛰️ <span id="satTxt">0</span></span>
+        <span class="sb-divider">|</span>
         <button class="sb-item sb-res-btn" id="navBtn" title="Heading, attitude &amp; GPS details">🧭 <span id="hdgTxt">--°</span></button>
         <span class="sb-divider">|</span>
         <span class="sb-item" title="UNO Q eMMC Storage">💾 12/27 GB</span>
+        <span class="sb-divider">|</span>
         <span class="sb-item" title="QRB2210 Linux RAM">🎛️ <span id="ramTxt">0.51/3.69 GB</span></span>
-        <span class="sb-item" title="QRB2210 CPU Load">⚡ <span id="cpuTxt">3%</span></span>
+        <span class="sb-divider">|</span>
         <button class="sb-item sb-res-btn" id="resBtn" title="System Resources Logger">📈 Resources</button>
+        <span class="sb-divider">|</span>
       </div>
 
       <div class="sb-right">
-        <span class="sb-item"><span class="dot green" style="display:inline-block;margin-right:4px;"></span>Wi-Fi</span>
+        <button class="sb-item sb-res-btn" id="wifiBtn" title="Show Wi-Fi &amp; IP Address"><span class="dot green" style="display:inline-block;margin-right:5px;"></span>Wi-Fi</button>
+        <span class="sb-divider">|</span>
+        <span class="sb-item" id="liveTimeTxt" title="Live Local Time">🕒 --:--:--</span>
+        <span class="sb-divider">|</span>
         <button class="sb-stop-btn" id="emergencyStopBtn" title="Emergency Stop All Actuators">■ Stop</button>
       </div>
     </footer>
@@ -302,6 +313,56 @@
         </div>
       </div>
       <div class="res-hint" id="navHint">Waiting for data from the UNO Q.</div>
+    </div>
+  </div>
+
+  <!-- WI-FI / IP ADDRESS POPUP -->
+  <div class="res-modal" id="wifiModal" aria-hidden="true">
+    <div class="res-card wifi-card" role="dialog" aria-label="Wi-Fi and IP address">
+      <div class="res-head">
+        <span class="res-title">Wi-Fi · Network Info</span>
+        <button class="res-close" id="wifiClose" title="Close">×</button>
+      </div>
+      <div class="wifi-ip-box">
+        <span class="wifi-ip-lbl">Board IP Address</span>
+        <strong class="wifi-ip-val" id="wifiIpTxt">--</strong>
+        <button class="btn-secondary" id="wifiCopyBtn" title="Copy IP address">Copy IP</button>
+      </div>
+      <div class="nav-row"><span>Hostname</span><strong id="wifiHostTxt">--</strong></div>
+      <div class="nav-row"><span>Interface</span><strong id="wifiIfaceTxt">--</strong></div>
+      <div class="nav-row"><span>Dashboard URL</span><strong id="wifiUrlTxt">--</strong></div>
+      <div class="res-hint" id="wifiHint">Querying UNO Q network interface…</div>
+    </div>
+  </div>
+
+  <!-- SCAN REPORT LOG MODAL (SHEETS EXPORT) -->
+  <div class="res-modal" id="logModal" aria-hidden="true">
+    <div class="res-card log-card" role="dialog" aria-label="Plant scan report log">
+      <div class="res-head">
+        <span class="res-title">Scan Report Log</span>
+        <button class="btn-secondary" id="logDownloadBtn">📥 Download CSV</button>
+        <button class="btn-secondary" id="logClearBtn">Clear</button>
+        <button class="res-close" id="logClose" title="Close">×</button>
+      </div>
+      <div class="log-table-wrap">
+        <table class="log-table">
+          <thead>
+            <tr>
+              <th>Image</th>
+              <th>Time</th>
+              <th>Lat</th>
+              <th>Lon</th>
+              <th>Diagnosis</th>
+              <th>Conf</th>
+              <th>Depth</th>
+            </tr>
+          </thead>
+          <tbody id="scanLogBody">
+            <tr><td colspan="7" class="log-empty">No scans logged yet. Click Scan Leaf (CNN) to record entries.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="res-hint" id="logHint">Exports as Google Sheets / Excel compatible CSV (e.g. img1, lat, lon, disease).</div>
     </div>
   </div>
 

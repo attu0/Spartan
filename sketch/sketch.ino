@@ -35,16 +35,14 @@ StepperMotor *motorZ; // Z-axis (Driver 3 - Shoulder Side 1)
 #define BASE_DIR_PIN  -1
 
 // ============================================================
-// SERVO (180° positional, standard servo) — End Effector
+// SERVO (180° positional, standard servo) — 3rd DOF (End Effector)
 // ============================================================
 
 #define SERVO_PIN 9
 
-const int SERVO_OPEN_ANGLE  = 0;
-const int SERVO_CLOSE_ANGLE = 180;
 const unsigned long END_EFF_STEP_MS = 25;
 
-Servo gripperServo;
+Servo endEffectorServo;
 int servoAngle = 75;                // current angle, for UI/jogging state
 
 // ============================================================
@@ -303,8 +301,8 @@ void setup() {
   motorY = cnc_shield.get_motor(1);
   motorZ = cnc_shield.get_motor(2);
 
-  gripperServo.attach(SERVO_PIN);
-  gripperServo.write(servoAngle);
+  endEffectorServo.attach(SERVO_PIN);
+  endEffectorServo.write(servoAngle);
 
   Bridge.provide("set_motor_x", set_motor_x);
   Bridge.provide("set_motor_y", set_motor_y);
@@ -495,14 +493,14 @@ int get_motor_x() { return directionX; }
 int get_motor_y() { return directionY; }
 
 // ============================================================
-// SERVO CONTROL (180° positional gripper)
+// SERVO CONTROL (180° positional 3rd joint / End Effector)
 // ============================================================
 
 void set_servo_angle(int angle) {
   if (angle < 0) angle = 0;
   if (angle > 180) angle = 180;
   servoAngle = angle;
-  gripperServo.write(servoAngle);
+  endEffectorServo.write(servoAngle);
 }
 
 void set_end_effector_dir(int direction) {
