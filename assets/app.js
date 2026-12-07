@@ -148,8 +148,11 @@
     socket.on('telemetry', t => {
       if (t.gps && t.gps.fix) {
         roverState.lat = +t.gps.lat; roverState.lon = +t.gps.lon;
-        document.getElementById('gpsLatTxt').textContent = `LAT: ${roverState.lat.toFixed(4)}° N`;
-        document.getElementById('gpsLonTxt').textContent = `LON: ${roverState.lon.toFixed(4)}° E`;
+        document.getElementById('gpsLatTxt').textContent = `LAT: ${Math.abs(roverState.lat).toFixed(5)}° ${roverState.lat >= 0 ? 'N' : 'S'}`;
+        document.getElementById('gpsLonTxt').textContent = `LON: ${Math.abs(roverState.lon).toFixed(5)}° ${roverState.lon >= 0 ? 'E' : 'W'}`;
+      } else if (t.gps && !isSimMode) {
+        document.getElementById('gpsLatTxt').textContent = 'LAT: no fix';
+        document.getElementById('gpsLonTxt').textContent = 'LON: no fix';
       }
       if (!isSimMode && t.rpm) {
         roverState.rpmL = t.rpm[0]; roverState.rpmR = t.rpm[1];
@@ -975,4 +978,178 @@
   window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
   window.addEventListener('resize', drawAll);
   new MutationObserver(drawAll).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+})();
+
+// ==================== NAVIGATION: IMU HEADING + GPS ====================
+(function () {
+  // Calibration knobs. If the heading number goes DOWN when you turn the rover clockwise,
+  // set HEADING_SIGN = -1. HEADING_OFFSET (deg) lines "0" up with north / the rover's nose.
+  // Flip ROLL_SIGN / PITCH_SIGN if the horizon tilts the wrong way.
+  const HEADING_SIGN = 1, HEADING_OFFSET = 0;
+  const ROLL_SIGN = 1, PITCH_SIGN = 1;
+  const STALE_MS = 3000;
+
+  const $ = id => document.getElementById(id);
+  const modal = $('navModal');
+  const nav = {
+    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0 },
+    gps: { lat: 0, lon: 0, sats: 0, fix: false, chars: 0, online: false, ts: 0 },
+  };
+  const CARDS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+  const norm360 = d => ((d % 360) + 360) % 360;
+  const heading = () => norm360(HEADING_SIGN * nav.imu.yaw + HEADING_OFFSET);
+  const cardinal = h => CARDS[Math.round(h / 22.5) % 16];
+  const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const isOpen = () => modal.classList.contains('show');
+  const imuLive = () => nav.imu.online && Date.now() - nav.imu.ts < STALE_MS;
+  const gpsLive = () => nav.gps.online && Date.now() - nav.gps.ts < STALE_MS;
+  const coord = (v, pos, neg) => `${Math.abs(v).toFixed(6)}° ${v >= 0 ? pos : neg}`;
+
+  function fit(cv) {                       // crisp canvas that follows its CSS size
+    const dpr = window.devicePixelRatio || 1, s = cv.clientWidth;
+    if (!s) return null;
+    if (cv.width !== Math.round(s * dpr)) { cv.width = Math.round(s * dpr); cv.height = Math.round(s * dpr); }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, s, s);
+    return { g, s };
+  }
+
+  function noData(g, c, r, msg) {
+    g.fillStyle = 'rgba(0,0,0,0.35)';
+    g.beginPath(); g.arc(c, c, r, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#F1F5F9'; g.font = 'bold 12px "IBM Plex Mono", monospace';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(msg, c, c + r * 0.55);
+  }
+
+  function drawCompass() {
+    const f = fit($('compassCanvas')); if (!f) return;
+    const { g, s } = f, c = s / 2, r = c - 6, live = imuLive();
+    const h = live ? heading() : 0;
+    const text = cssVar('--text-main'), muted = cssVar('--text-muted'), teal = cssVar('--arduino-teal-bright');
+
+    g.save(); g.translate(c, c); g.rotate(-h * Math.PI / 180);       // the card turns, the nose stays up
+    g.strokeStyle = muted; g.lineWidth = 2;
+    g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke();
+    for (let a = 0; a < 360; a += 10) {
+      const len = a % 90 === 0 ? 14 : (a % 30 === 0 ? 10 : 5);
+      g.save(); g.rotate(a * Math.PI / 180); g.lineWidth = a % 90 === 0 ? 2 : 1;
+      g.beginPath(); g.moveTo(0, -r); g.lineTo(0, -r + len); g.stroke(); g.restore();
+    }
+    g.font = 'bold 14px "IBM Plex Mono", monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    [['N', 0], ['E', 90], ['S', 180], ['W', 270]].forEach(([t, a]) => {
+      g.save(); g.rotate(a * Math.PI / 180); g.translate(0, -r + 30);
+      g.fillStyle = t === 'N' ? '#EF4444' : text; g.fillText(t, 0, 0); g.restore();
+    });
+    g.restore();
+
+    g.fillStyle = teal;                                              // fixed lubber mark at the top
+    g.beginPath(); g.moveTo(c - 7, 0); g.lineTo(c + 7, 0); g.lineTo(c, 12); g.closePath(); g.fill();
+    g.beginPath();                                                   // rover symbol in the middle
+    g.moveTo(c, c - 16); g.lineTo(c + 10, c + 12); g.lineTo(c, c + 6); g.lineTo(c - 10, c + 12); g.closePath(); g.fill();
+    if (!live) noData(g, c, r, 'NO IMU DATA');
+  }
+
+  function drawHorizon() {
+    const f = fit($('horizonCanvas')); if (!f) return;
+    const { g, s } = f, c = s / 2, r = c - 6, live = imuLive();
+    const roll = live ? ROLL_SIGN * nav.imu.roll : 0, pitch = live ? PITCH_SIGN * nav.imu.pitch : 0;
+    const ppd = r / 40;                                              // +-40 deg visible
+    const off = Math.max(-45, Math.min(45, pitch)) * ppd;           // nose up -> horizon moves down
+
+    g.save();
+    g.beginPath(); g.arc(c, c, r, 0, Math.PI * 2); g.clip();
+    g.translate(c, c); g.rotate(-roll * Math.PI / 180);
+    g.fillStyle = 'rgba(56,189,248,0.55)'; g.fillRect(-2 * r, -2 * r, 4 * r, 2 * r + off);
+    g.fillStyle = 'rgba(146,64,14,0.65)';  g.fillRect(-2 * r, off, 4 * r, 2 * r);
+    g.strokeStyle = '#F8FAFC'; g.fillStyle = '#F8FAFC'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(-2 * r, off); g.lineTo(2 * r, off); g.stroke();
+    g.lineWidth = 1; g.font = '10px "IBM Plex Mono", monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    [-30, -20, -10, 10, 20, 30].forEach(d => {
+      const y = off - d * ppd, w = Math.abs(d) % 20 === 0 ? 30 : 18;
+      g.beginPath(); g.moveTo(-w, y); g.lineTo(w, y); g.stroke();
+      if (Math.abs(d) % 20 === 0) { g.fillText(String(Math.abs(d)), w + 12, y); g.fillText(String(Math.abs(d)), -w - 12, y); }
+    });
+    g.restore();
+
+    g.strokeStyle = cssVar('--border-color'); g.lineWidth = 3;
+    g.beginPath(); g.arc(c, c, r, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = '#F59E0B'; g.fillStyle = '#F59E0B'; g.lineWidth = 3;   // fixed rover reference
+    g.beginPath(); g.moveTo(c - 46, c); g.lineTo(c - 14, c); g.moveTo(c + 14, c); g.lineTo(c + 46, c); g.stroke();
+    g.beginPath(); g.arc(c, c, 3, 0, Math.PI * 2); g.fill();
+    if (!live) noData(g, c, r, 'NO IMU DATA');
+  }
+
+  function render() {
+    const live = imuLive(), h = heading();
+    $('hdgTxt').textContent = live ? `${Math.round(h) % 360}° ${cardinal(h)}` : '--°';
+    $('navLiveDot').classList.toggle('flash', live || gpsLive());
+    if (!isOpen()) return;
+
+    $('navYaw').textContent = live ? `${Math.round(h) % 360}° ${cardinal(h)}` : 'NO DATA';
+    $('navRoll').textContent = live ? `${(ROLL_SIGN * nav.imu.roll).toFixed(1)}°` : '--';
+    $('navPitch').textContent = live ? `${(PITCH_SIGN * nav.imu.pitch).toFixed(1)}°` : '--';
+    drawCompass(); drawHorizon();
+
+    const gp = nav.gps, on = gpsLive(), fix = on && gp.fix;
+    const st = $('navFix');
+    st.textContent = fix ? 'FIX' : (on ? 'NO FIX' : 'NO DATA');
+    st.className = 'nav-fix ' + (fix ? 'ok' : (on ? 'warn' : 'bad'));
+    $('navLat').textContent = fix ? coord(gp.lat, 'N', 'S') : '--';
+    $('navLon').textContent = fix ? coord(gp.lon, 'E', 'W') : '--';
+    $('navSats').textContent = on ? gp.sats : '--';
+    $('navChars').textContent = on ? gp.chars : '--';
+    $('navAge').textContent = gp.ts ? `${Math.round((Date.now() - gp.ts) / 1000)} s ago` : '--';
+    const link = $('navMapLink');
+    link.classList.toggle('disabled', !fix);
+    link.href = fix ? `https://maps.google.com/?q=${gp.lat.toFixed(6)},${gp.lon.toFixed(6)}` : '#';
+    $('navHint').textContent =
+      !on ? 'No GPS data from the UNO Q (is the board linked and the sketch running?).'
+      : fix ? `GPS fix OK, ${gp.sats} satellites in use.`
+      : gp.chars === 0 ? 'No NMEA data from the NEO-6M. Check wiring (module TX to D0) and power.'
+      : 'Receiving NMEA, waiting for a fix. Needs a clear view of the sky; a cold start can take several minutes.';
+  }
+
+  // ---- live data from main.py ----
+  socket.on('imu', m => {
+    if (!m) return;
+    nav.imu = { yaw: +m.yaw || 0, roll: +m.roll || 0, pitch: +m.pitch || 0, online: !!m.online, ts: Date.now() };
+    render();
+  });
+  socket.on('telemetry', t => {
+    const g = t && t.gps; if (!g) return;
+    nav.gps = { lat: +g.lat || 0, lon: +g.lon || 0, sats: g.sats | 0, fix: !!g.fix,
+                chars: g.chars | 0, online: g.online !== false, ts: Date.now() };
+    $('satTxt').textContent = nav.gps.sats;
+    render();
+  });
+  socket.on('disconnect', () => { nav.imu.online = false; nav.gps.online = false; render(); });
+  setInterval(render, 1000);               // ages the data, so a silent sensor turns to NO DATA
+
+  // ---- Sim Mode: synthetic heading / attitude / GPS so the panel can be demoed without the board ----
+  let simHdg = 0, simN = 0;
+  setInterval(() => {
+    if (!isSimMode || isConnected) return;
+    const t = Date.now();
+    simHdg = norm360(simHdg + roverState.vx * 4);                    // turning right increases heading
+    nav.imu = { yaw: HEADING_SIGN * (simHdg - HEADING_OFFSET), roll: Math.sin(t / 900) * 3,
+                pitch: Math.sin(t / 1300) * 2, online: true, ts: t };
+    if (++simN % 10 === 0) {
+      nav.gps = { lat: roverState.lat, lon: roverState.lon, sats: 9, fix: true, chars: simN * 8, online: true, ts: t };
+      $('satTxt').textContent = 9;
+    }
+    render();
+  }, 100);
+
+  // ---- open / close ----
+  const open = () => { modal.classList.add('show'); modal.setAttribute('aria-hidden', 'false'); requestAnimationFrame(render); };
+  const close = () => { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); };
+  $('navBtn').addEventListener('click', open);
+  $('navClose').addEventListener('click', close);
+  modal.addEventListener('click', e => { if (e.target === modal) close(); });
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  window.addEventListener('resize', () => { if (isOpen()) render(); });
+  new MutationObserver(() => { if (isOpen()) render(); })
+    .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 })();

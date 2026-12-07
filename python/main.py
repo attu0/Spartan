@@ -2,6 +2,7 @@ import threading
 import time
 import base64
 import datetime
+import math
 import os
 
 import psutil
@@ -39,6 +40,13 @@ state = {
     "spraying": False,
 }
 lock = threading.Lock()
+
+# Latest sensor data pushed up from the MCU sketch (Bridge.notify -> Bridge.provide below)
+IMU_STALE_S = 2.0         # IMU is ~16 Hz, so 2 s of silence means it is gone
+GPS_STALE_S = 3.0         # GPS is 1 Hz
+imu = {"yaw": 0.0, "roll": 0.0, "pitch": 0.0, "ts": 0.0}
+gps = {"lat": 0.0, "lon": 0.0, "sats": 0, "valid": False, "chars": 0, "ts": 0.0}
+sensor_lock = threading.Lock()
 
 
 # ---------------- MCU helpers ----------------
@@ -201,11 +209,58 @@ for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm", on_arm),
     web_ui.on_message(name, fn)
 
 
-# ---------------- GPS ----------------
+# ---------------- GPS + IMU (data comes from the sketch) ----------------
+def on_att(yaw, roll, pitch):
+    """sketch: Bridge.notify("att", yaw, roll, pitch)  (~16 Hz)"""
+    vals = (float(yaw), float(roll), float(pitch))
+    if not all(math.isfinite(v) for v in vals):     # NaN would break the JSON to the browser
+        return
+    with sensor_lock:
+        imu.update(yaw=vals[0], roll=vals[1], pitch=vals[2], ts=time.time())
+
+
+def on_gps_update(lat, lng, sats, valid, chars):
+    """sketch: Bridge.notify("gps_update", lat, lng, sats, valid, chars)  (1 Hz)"""
+    with sensor_lock:
+        gps.update(lat=float(lat), lon=float(lng), sats=int(sats),
+                   valid=bool(valid), chars=int(chars), ts=time.time())
+
+
+if Bridge is not None:
+    try:
+        Bridge.provide("att", on_att)
+        Bridge.provide("gps_update", on_gps_update)
+    except Exception as e:
+        print(f"Bridge.provide failed: {e}", flush=True)
+
+
 def read_gps():
-    """TODO: read the NEO-6M (serial/NMEA or via the sketch).
-    Return {"fix": True, "lat": ..., "lon": ...} when you have a fix."""
-    return {"fix": False}
+    with sensor_lock:
+        g = dict(gps)
+    online = bool(g["ts"]) and time.time() - g["ts"] < GPS_STALE_S
+    return {"fix": online and g["valid"], "lat": g["lat"], "lon": g["lon"],
+            "sats": g["sats"], "chars": g["chars"], "online": online}
+
+
+def read_imu():
+    with sensor_lock:
+        i = dict(imu)
+    online = bool(i["ts"]) and time.time() - i["ts"] < IMU_STALE_S
+    return {"online": online, "yaw": round(i["yaw"], 1),
+            "roll": round(i["roll"], 1), "pitch": round(i["pitch"], 1)}
+
+
+def imu_loop():
+    # 10 Hz push so the compass / horizon in the browser move smoothly
+    while True:
+        try:
+            web_ui.send_message("imu", read_imu())
+        except Exception as e:
+            print(f"imu_loop error: {e}", flush=True)
+        time.sleep(0.1)
+
+
+threading.Thread(target=imu_loop, daemon=True).start()
 
 
 # ---------------- System resources logger ----------------
@@ -261,7 +316,7 @@ def telemetry_loop():
             left, right = wheel_speeds(state["linear"], state["angular"])
         web_ui.send_message("telemetry", {
             "battery": 87,                    # TODO: real reading
-            "heading": 0,                     # TODO: IMU / compass
+            "heading": read_imu()["yaw"],     # raw yaw; the dashboard applies sign/offset
             "gps": read_gps(),
             "rpm": [round(left * 130), round(right * 130)],   # estimate from command
             "spraying": state["spraying"],

@@ -24,7 +24,7 @@
       <div class="conn-group">
         <div class="link-pill" id="linkPill"><span class="ldot"></span><span id="linkTxt">Connecting…</span></div>
         <button class="btn-primary" id="connectBtn">Reconnect</button>
-        
+
         <div class="sim-toggle-wrap" id="simToggle">
           <div class="sim-switch"></div>
           <span class="sim-label" id="simLabel">Sim Mode: OFF</span>
@@ -203,6 +203,8 @@
         <span class="sb-item sb-gps" title="Live NEO-6M GPS Coordinates">
           📍 <strong id="gpsLatTxt">LAT: 17.0542° N</strong> &nbsp; <strong id="gpsLonTxt">LON: 74.2638° E</strong>
         </span>
+        <span class="sb-item" title="GPS satellites in use">🛰️ <span id="satTxt">0</span></span>
+        <button class="sb-item sb-res-btn" id="navBtn" title="Heading, attitude &amp; GPS details">🧭 <span id="hdgTxt">--°</span></button>
         <span class="sb-divider">|</span>
         <span class="sb-item" title="UNO Q eMMC Storage">💾 12/27 GB</span>
         <span class="sb-item" title="QRB2210 Linux RAM">🎛️ <span id="ramTxt">0.51/3.69 GB</span></span>
@@ -253,6 +255,41 @@
         </div>
       </div>
       <div class="res-hint" id="resHint">Live: sampled every 5 s from the UNO Q.</div>
+    </div>
+  </div>
+
+  <!-- NAVIGATION: IMU HEADING + GPS -->
+  <div class="res-modal" id="navModal" aria-hidden="true">
+    <div class="res-card" role="dialog" aria-label="Navigation: heading, attitude and GPS">
+      <div class="res-head">
+        <span class="res-title">Navigation · IMU + GPS</span>
+        <span class="res-live-dot" id="navLiveDot" title="Flashes while live data arrives"></span>
+        <button class="res-close" id="navClose" title="Close">×</button>
+      </div>
+      <div class="res-body">
+        <div class="res-chart-box nav-box">
+          <div class="res-chart-title">Heading (Yaw)</div>
+          <canvas id="compassCanvas"></canvas>
+          <div class="nav-big" id="navYaw">NO DATA</div>
+        </div>
+        <div class="res-chart-box nav-box">
+          <div class="res-chart-title">Attitude (Roll / Pitch)</div>
+          <canvas id="horizonCanvas"></canvas>
+          <div class="nav-row"><span>Roll</span><strong id="navRoll">--</strong></div>
+          <div class="nav-row"><span>Pitch</span><strong id="navPitch">--</strong></div>
+        </div>
+        <div class="res-chart-box nav-box">
+          <div class="res-chart-title">GPS (NEO-6M)</div>
+          <div class="nav-row"><span>Status</span><strong id="navFix" class="nav-fix bad">NO DATA</strong></div>
+          <div class="nav-row"><span>Latitude</span><strong id="navLat">--</strong></div>
+          <div class="nav-row"><span>Longitude</span><strong id="navLon">--</strong></div>
+          <div class="nav-row"><span>Satellites</span><strong id="navSats">0</strong></div>
+          <div class="nav-row"><span>NMEA chars</span><strong id="navChars">0</strong></div>
+          <div class="nav-row"><span>Last update</span><strong id="navAge">--</strong></div>
+          <a class="btn-secondary nav-map-link disabled" id="navMapLink" href="#" target="_blank" rel="noopener">📍 Open in Google Maps</a>
+        </div>
+      </div>
+      <div class="res-hint" id="navHint">Waiting for data from the UNO Q.</div>
     </div>
   </div>
 

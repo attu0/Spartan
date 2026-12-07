@@ -841,7 +841,7 @@
 
 
 
-    
+
     .dpad-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
     :root { --bg-control: var(--bg-brick); --bg-control-hover: var(--bg-panel-sub); --shadow-card: 0 8px 24px rgba(0,0,0,.45); }
     /* ---- System Resources Logger ---- */
@@ -953,3 +953,16 @@
     }
     #liveFeedBtn.active { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); }
     .cnn-grid { grid-template-columns: 1fr; justify-items: center; }
+
+    /* ---- Navigation (IMU + GPS) modal ---- */
+    .nav-box { flex: 1 1 240px; display: flex; flex-direction: column; gap: 8px; }
+    .nav-box canvas { width: 100%; max-width: 230px; aspect-ratio: 1; height: auto; margin: 0 auto; display: block; }
+    .nav-big { font: 700 22px 'IBM Plex Mono', monospace; text-align: center; color: var(--text-main); }
+    .nav-row { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0;
+      border-bottom: 1px solid var(--border-subtle); font: 12px 'IBM Plex Mono', monospace; color: var(--text-secondary); }
+    .nav-row strong { color: var(--text-main); font-weight: 600; text-align: right; }
+    .nav-fix.ok   { color: var(--status-green); }
+    .nav-fix.warn { color: var(--status-amber); }
+    .nav-fix.bad  { color: var(--status-red); }
+    .nav-map-link { display: block; text-align: center; text-decoration: none; margin-top: 4px; }
+    .nav-map-link.disabled { pointer-events: none; opacity: .45; }
