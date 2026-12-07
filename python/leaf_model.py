@@ -53,8 +53,17 @@ class _Net:
         return p
 
 
-_m1 = _Net("50_40.tflite")
-_m2 = _Net("50_20.tflite")
+_m1 = None
+_m2 = None
+
+
+def _models():
+    """Load both TFLite models on first use (not at import time)."""
+    global _m1, _m2
+    if _m1 is None:
+        _m1 = _Net("50_40.tflite")
+        _m2 = _Net("50_20.tflite")
+    return _m1, _m2
 
 
 def _pretty(name):
@@ -71,13 +80,14 @@ def _to_array(image_b64):
 def classify(image_b64):
     """Returns the dict the web UI expects for the 'cnn_result' message."""
     img = _to_array(image_b64)
+    m1, m2 = _models()
 
-    p1 = _m1(img)
+    p1 = m1(img)
     i = int(p1.argmax())
     conf, name, model = float(p1[i]), CLASSES1[i], "model1"
 
     if conf < THRESHOLD:
-        p2 = _m2(img)
+        p2 = m2(img)
         j = int(p2.argmax())
         if float(p2[j]) > conf:
             conf, name, model = float(p2[j]), CLASSES2[j], "model2"

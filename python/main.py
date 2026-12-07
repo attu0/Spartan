@@ -14,8 +14,18 @@ from arduino.app_utils import App
 from arduino.app_bricks.web_ui import WebUI
 from arduino.app_bricks.dbstorage_tsstore import TimeSeriesStore
 
-from leaf_model import classify
-from vision_detector import VisionController
+# Optional heavy modules: if they fail to import, the rover/arm/IMU/GPS still run.
+try:
+    from leaf_model import classify
+except Exception as _e:
+    classify = None
+    print(f"leaf_model unavailable: {_e!r}", flush=True)
+
+try:
+    from vision_detector import VisionController
+except Exception as _e:
+    VisionController = None
+    print(f"vision_detector unavailable: {_e!r}", flush=True)
 
 try:
     import numpy as np
@@ -181,6 +191,9 @@ def on_cnn_predict(sid, data):
             if not img:
                 log("CNN: no image to analyse")
                 return
+            if classify is None:
+                log("CNN unavailable (import failed, see Python log)")
+                return
             res = classify(img)
         except Exception as e:
             log(f"CNN failed: {e}")
@@ -191,15 +204,22 @@ def on_cnn_predict(sid, data):
     threading.Thread(target=work, daemon=True).start()
 
 
-vision = VisionController(
-    feed_port=FEED_PORT,
-    detect_port=DETECT_PORT,
-    camera_index=CAMERA_INDEX,
-    log_fn=log,
-)
+vision = None
+if VisionController is not None:
+    try:
+        vision = VisionController(
+            feed_port=FEED_PORT,
+            detect_port=DETECT_PORT,
+            camera_index=CAMERA_INDEX,
+            log_fn=log,
+        )
+    except Exception as e:
+        print(f"VisionController init failed: {e!r}", flush=True)
 
 
 def _start_vision_safe():
+    if vision is None:
+        return
     try:
         vision.start_server()
     except Exception as e:
@@ -210,6 +230,9 @@ threading.Timer(0.5, _start_vision_safe).start()
 
 
 def on_vision_mode(sid, data):
+    if vision is None:
+        log("Vision unavailable (import failed, see Python log)")
+        return
     mode = str(data.get("mode", "off"))
     target = str(data.get("target", "all"))
     res = vision.set_mode(mode, target)
