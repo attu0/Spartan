@@ -18,11 +18,14 @@ from leaf_model import classify
 from vision_detector import VisionController
 
 try:
-    import cv2
     import numpy as np
 except Exception:
-    cv2 = None
     np = None
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
 # Bridge talks to the sketch on the MCU. If it is missing or the sketch does not
 # provide these functions yet, calls are logged and skipped instead of crashing.
@@ -68,7 +71,10 @@ def mcu(fn, *args):
 
 def log(msg):
     print(msg, flush=True)
-    web_ui.send_message("log", msg)
+    try:
+        web_ui.send_message("log", msg)
+    except Exception:
+        pass
 
 
 def _dir_from_val(val, deadband=0.15):
@@ -191,7 +197,16 @@ vision = VisionController(
     camera_index=CAMERA_INDEX,
     log_fn=log,
 )
-vision.start_server()
+
+
+def _start_vision_safe():
+    try:
+        vision.start_server()
+    except Exception as e:
+        print(f"Vision server startup error: {e}", flush=True)
+
+
+threading.Timer(0.5, _start_vision_safe).start()
 
 
 def on_vision_mode(sid, data):
@@ -472,7 +487,10 @@ def on_get_network_info():
     }
 
 
-web_ui.expose_api("GET", "/network_info", on_get_network_info)
+try:
+    web_ui.expose_api("GET", "/network_info", on_get_network_info)
+except Exception as e:
+    print(f"expose_api(/network_info) skipped: {e}", flush=True)
 
 
 def resources_loop():
@@ -513,12 +531,15 @@ def telemetry_loop():
                 stop_arm()
                 log("Watchdog: no arm commands, arm stopped")
             left, right = wheel_speeds(state["linear"], state["angular"])
-        web_ui.send_message("telemetry", {
-            "battery": 87,                    # TODO: real reading
-            "heading": read_imu()["yaw"],     # raw yaw; the dashboard applies sign/offset
-            "gps": read_gps(),
-            "rpm": [round(left * 130), round(right * 130)],   # estimate from command
-        })
+        try:
+            web_ui.send_message("telemetry", {
+                "battery": 87,                    # TODO: real reading
+                "heading": read_imu()["yaw"],     # raw yaw; the dashboard applies sign/offset
+                "gps": read_gps(),
+                "rpm": [round(left * 130), round(right * 130)],   # estimate from command
+            })
+        except Exception as e:
+            print(f"telemetry_loop error: {e}", flush=True)
         time.sleep(0.5)
 
 

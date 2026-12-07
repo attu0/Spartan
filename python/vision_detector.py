@@ -1,14 +1,16 @@
-"""Mutually-exclusive MediaPipe Face & ONNX YOLO detection + MJPEG server for Spartan.
+"""Mutually-exclusive Face (MediaPipe / TFLite) & ONNX YOLO detection + MJPEG server.
 
-Only one model is ever loaded and running at a time: switching between 'face',
-'yolo', and 'off' immediately closes and garbage-collects the inactive model
-and releases the camera source when idle to keep CPU/RAM low on the 4 GB UNO Q.
+Designed for the 4 GB Arduino UNO Q:
+- Strictly one detector model loaded at a time (switching unloads the other + gc.collect).
+- Works both with OpenCV (cv2) AND headless with Pillow + NumPy when cv2/mediapipe
+  are not installed in the App Lab container.
 """
 
 from __future__ import annotations
 
 import ast
 import gc
+import io
 import json
 import os
 import sys
@@ -19,14 +21,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from PIL import Image, ImageDraw
+
 try:
     import cv2
-    import numpy as np
 except Exception:
     cv2 = None
-    np = None
 
-# Optional: allow reusing cam_detect from sibling /home/atharv/UbuntuData/yolo/src if present
 _YOLO_SRC = Path("/home/atharv/UbuntuData/yolo/src")
 if _YOLO_SRC.is_dir() and str(_YOLO_SRC) not in sys.path:
     sys.path.insert(0, str(_YOLO_SRC))
@@ -52,7 +54,50 @@ def _find_model(filename: str) -> Path:
     raise FileNotFoundError(f"Model '{filename}' not found in {MODEL_DIR} or {YOLO_FALLBACK_DIR}")
 
 
-# ---------------- Lightweight built-in detectors (when cam_detect is absent) ----------------
+def _nms_xywh(boxes_xywh: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
+    """Pure-NumPy greedy NMS on [x, y, w, h] boxes."""
+    if len(scores) == 0:
+        return []
+    x1 = boxes_xywh[:, 0]
+    y1 = boxes_xywh[:, 1]
+    x2 = x1 + boxes_xywh[:, 2]
+    y2 = y1 + boxes_xywh[:, 3]
+    areas = np.maximum(0.0, boxes_xywh[:, 2]) * np.maximum(0.0, boxes_xywh[:, 3])
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[order[1:]] - inter
+        iou = np.where(union > 0.0, inter / union, 0.0)
+        order = order[1:][iou <= iou_thresh]
+    return keep
+
+
+def _resize_rgb(rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    if cv2 is not None:
+        return cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+    return np.asarray(Image.fromarray(rgb).resize((target_w, target_h), Image.BILINEAR))
+
+
+def _encode_jpeg(rgb: np.ndarray, quality: int = 80) -> bytes | None:
+    if cv2 is not None:
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        return buf.tobytes() if ok else None
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+# ---------------- ONNX YOLO Detector (Pure NumPy + ONNX Runtime) ----------------
 class _LocalOnnxYolo:
     def __init__(self, model_path: Path, conf: float = 0.45, iou: float = 0.45, threads: int = 2) -> None:
         import onnxruntime as ort
@@ -90,16 +135,15 @@ class _LocalOnnxYolo:
     def set_classes(self, classes: list[int] | None) -> None:
         self._classes = classes
 
-    def detect(self, frame_bgr: Any) -> list[dict[str, Any]]:
-        fh, fw = frame_bgr.shape[:2]
+    def detect(self, frame_rgb: np.ndarray) -> list[dict[str, Any]]:
+        fh, fw = frame_rgb.shape[:2]
         scale = min(self._iw / fw, self._ih / fh)
         nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
-        resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        resized = _resize_rgb(frame_rgb, nw, nh)
         canvas = np.full((self._ih, self._iw, 3), 114, dtype=np.uint8)
         px, py = (self._iw - nw) // 2, (self._ih - nh) // 2
         canvas[py:py + nh, px:px + nw] = resized
-        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-        blob = np.expand_dims(np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0, 0)
+        blob = np.expand_dims(np.transpose(canvas, (2, 0, 1)).astype(np.float32) / 255.0, 0)
 
         out = self._sess.run(None, {self._inp_name: blob})[0]
         arr = np.squeeze(out, axis=0) if out.ndim == 3 else out
@@ -139,11 +183,9 @@ class _LocalOnnxYolo:
         y1 = (boxes[:, 1] - boxes[:, 3] * 0.5 - py) / scale
         w = boxes[:, 2] / scale
         h = boxes[:, 3] / scale
-        idxs = cv2.dnn.NMSBoxes(np.stack([x1, y1, w, h], axis=1).tolist(), confs.tolist(), self._conf, self._iou)
-        if len(idxs) == 0:
-            return []
+        keep = _nms_xywh(np.stack([x1, y1, w, h], axis=1), confs, self._iou)
         dets = []
-        for idx in np.asarray(idxs).flatten():
+        for idx in keep:
             cid = int(cids[idx])
             bx1 = max(0, min(fw, int(round(float(x1[idx])))))
             by1 = max(0, min(fh, int(round(float(y1[idx])))))
@@ -156,6 +198,7 @@ class _LocalOnnxYolo:
         self._sess = None
 
 
+# ---------------- Face Detector (MediaPipe if available, else ai_edge_litert BlazeFace) ----------------
 class _LocalMediaPipeFace:
     def __init__(self, model_path: Path, conf: float = 0.50) -> None:
         import mediapipe as mp
@@ -170,13 +213,9 @@ class _LocalMediaPipeFace:
         self._det = mp.tasks.vision.FaceDetector.create_from_options(opts)
         self._conf = conf
 
-    def set_classes(self, classes: list[int] | None) -> None:
-        pass
-
-    def detect(self, frame_bgr: Any) -> list[dict[str, Any]]:
-        fh, fw = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+    def detect(self, frame_rgb: np.ndarray) -> list[dict[str, Any]]:
+        fh, fw = frame_rgb.shape[:2]
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=frame_rgb)
         res = self._det.detect(mp_img)
         dets = []
         for d in getattr(res, "detections", []):
@@ -199,6 +238,140 @@ class _LocalMediaPipeFace:
             except Exception:
                 pass
             self._det = None
+
+
+class _LocalTFLiteBlazeFace:
+    """Runs blaze_face_short_range.tflite directly with ai_edge_litert (no mediapipe needed)."""
+
+    def __init__(self, model_path: Path, conf: float = 0.55, iou: float = 0.30, threads: int = 2) -> None:
+        try:
+            from ai_edge_litert.interpreter import Interpreter
+        except ImportError:
+            from tflite_runtime.interpreter import Interpreter
+
+        self._it = Interpreter(model_path=str(model_path), num_threads=max(1, threads))
+        self._it.allocate_tensors()
+        self._inp = self._it.get_input_details()[0]
+        self._outs = self._it.get_output_details()
+        self._conf = conf
+        self._iou = iou
+        self._anchors = self._build_anchors()
+
+    @staticmethod
+    def _build_anchors() -> np.ndarray:
+        anchors = []
+        for grid, num in ((16, 2), (8, 6)):
+            for y in range(grid):
+                for x in range(grid):
+                    cx, cy = (x + 0.5) / grid, (y + 0.5) / grid
+                    for _ in range(num):
+                        anchors.append((cx, cy))
+        return np.asarray(anchors, dtype=np.float32)
+
+    def detect(self, frame_rgb: np.ndarray) -> list[dict[str, Any]]:
+        fh, fw = frame_rgb.shape[:2]
+        scale = min(128.0 / fw, 128.0 / fh)
+        nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
+        resized = _resize_rgb(frame_rgb, nw, nh)
+        canvas = np.zeros((128, 128, 3), dtype=np.uint8)
+        px, py = (128 - nw) // 2, (128 - nh) // 2
+        canvas[py:py + nh, px:px + nw] = resized
+
+        x = (canvas.astype(np.float32) / 127.5) - 1.0
+        self._it.set_tensor(self._inp["index"], np.expand_dims(x, 0))
+        self._it.invoke()
+
+        reg = None
+        cls = None
+        for od in self._outs:
+            t = self._it.get_tensor(od["index"])[0]
+            if t.shape[-1] == 16:
+                reg = t
+            elif t.shape[-1] == 1:
+                cls = t[:, 0]
+        if reg is None or cls is None:
+            return []
+
+        logits = np.clip(cls, -50.0, 50.0)
+        scores = 1.0 / (1.0 + np.exp(-logits))
+        mask = scores >= self._conf
+        if not np.any(mask):
+            return []
+
+        r = reg[mask]
+        a = self._anchors[mask]
+        s = scores[mask]
+        cx = r[:, 0] / 128.0 + a[:, 0]
+        cy = r[:, 1] / 128.0 + a[:, 1]
+        bw = r[:, 2] / 128.0
+        bh = r[:, 3] / 128.0
+
+        x1 = ((cx - bw * 0.5) * 128.0 - px) / scale
+        y1 = ((cy - bh * 0.5) * 128.0 - py) / scale
+        w = (bw * 128.0) / scale
+        h = (bh * 128.0) / scale
+
+        keep = _nms_xywh(np.stack([x1, y1, w, h], axis=1), s, self._iou)
+        dets = []
+        for idx in keep:
+            bx1 = max(0, min(fw, int(round(float(x1[idx])))))
+            by1 = max(0, min(fh, int(round(float(y1[idx])))))
+            bx2 = max(bx1, min(fw, int(round(float(x1[idx] + w[idx])))))
+            by2 = max(by1, min(fh, int(round(float(y1[idx] + h[idx])))))
+            dets.append({"label": "face", "class_id": 0, "conf": float(s[idx]), "bbox": (bx1, by1, bx2, by2)})
+        return dets
+
+    def close(self) -> None:
+        self._it = None
+
+
+# ---------------- Frame Readers (MJPEG stream or OpenCV USB camera) ----------------
+class _MjpegReader:
+    def __init__(self, url: str) -> None:
+        self._resp = urllib.request.urlopen(url, timeout=2.0)
+        self._buf = bytearray()
+
+    def read_rgb(self) -> np.ndarray | None:
+        while True:
+            chunk = self._resp.read(4096)
+            if not chunk:
+                return None
+            self._buf.extend(chunk)
+            start = self._buf.find(b"\xff\xd8")
+            end = self._buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
+            if start != -1 and end != -1:
+                jpg = bytes(self._buf[start:end + 2])
+                del self._buf[:end + 2]
+                # Keep buffer trimmed to latest frame
+                if len(self._buf) > 131072:
+                    self._buf.clear()
+                return np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB"))
+
+    def close(self) -> None:
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+
+class _CvCameraReader:
+    def __init__(self, index: int) -> None:
+        self._cap = cv2.VideoCapture(index)
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not self._cap.isOpened():
+            self._cap.release()
+            raise RuntimeError(f"Cannot open camera {index}")
+
+    def read_rgb(self) -> np.ndarray | None:
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            return None
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    def close(self) -> None:
+        self._cap.release()
 
 
 # ---------------- Mutually-exclusive Vision Controller + MJPEG Server ----------------
@@ -231,7 +404,7 @@ class VisionController:
         self._started = False
 
     def start_server(self) -> None:
-        if self._started or cv2 is None or np is None:
+        if self._started:
             return
         ctrl = self
 
@@ -319,10 +492,16 @@ class VisionController:
         threads = int(os.environ.get("VISION_THREADS", "2"))
         if mode == "face":
             model_path = _find_model("blaze_face_short_range.tflite")
-            det = _LocalMediaPipeFace(model_path=model_path, conf=0.50)
+            try:
+                import mediapipe  # noqa: F401
+                det: Any = _LocalMediaPipeFace(model_path=model_path, conf=0.50)
+                backend = "MediaPipe"
+            except Exception:
+                det = _LocalTFLiteBlazeFace(model_path=model_path, conf=0.55, threads=threads)
+                backend = "LiteRT BlazeFace"
             self._detector = det
             self._loaded_mode = "face"
-            self.log("Vision: MediaPipe FaceDetector loaded (YOLO unloaded)")
+            self.log(f"Vision: {backend} Face loaded (YOLO unloaded)")
             return det
         if mode == "yolo":
             model_path = _find_model("yolo11n.onnx")
@@ -330,54 +509,57 @@ class VisionController:
             det.set_classes(classes)
             self._detector = det
             self._loaded_mode = "yolo"
-            self.log("Vision: YOLO11n ONNX loaded (MediaPipe unloaded)")
+            self.log("Vision: YOLO11n ONNX loaded (Face unloaded)")
             return det
         return None
 
     def _open_frame_source(self):
-        # Prefer existing MJPEG feed from spartan_stereo (:8081) so we don't lock /dev/video*
         stream_url = os.environ.get("SPARTAN_STREAM_URL", f"http://127.0.0.1:{self.feed_port}/stream.mjpg")
         try:
-            with urllib.request.urlopen(stream_url, timeout=0.6) as resp:
-                if resp.status == 200:
-                    cap = cv2.VideoCapture(stream_url)
-                    if cap.isOpened():
-                        return cap, stream_url
-                    cap.release()
+            return _MjpegReader(stream_url), stream_url
         except Exception:
             pass
-
-        cap = cv2.VideoCapture(self.camera_index)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if cap.isOpened():
-            return cap, f"camera:{self.camera_index}"
-        cap.release()
+        if cv2 is not None:
+            try:
+                return _CvCameraReader(self.camera_index), f"camera:{self.camera_index}"
+            except Exception:
+                pass
         return None, "none"
 
-    def _draw_overlay(self, frame, dets: list[dict[str, Any]], mode: str, target: str, ms: float):
-        canvas = frame.copy()
-        fh, fw = canvas.shape[:2]
+    def _draw_overlay(self, frame_rgb: np.ndarray, dets: list[dict[str, Any]], mode: str, target: str, ms: float) -> np.ndarray:
+        fh, fw = frame_rgb.shape[:2]
         cx, cy = fw // 2, fh // 2
-        cv2.line(canvas, (cx - 12, cy), (cx + 12, cy), (200, 200, 200), 1)
-        cv2.line(canvas, (cx, cy - 12), (cx, cy + 12), (200, 200, 200), 1)
+        if cv2 is not None:
+            bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+            cv2.line(bgr, (cx - 12, cy), (cx + 12, cy), (200, 200, 200), 1)
+            cv2.line(bgr, (cx, cy - 12), (cx, cy + 12), (200, 200, 200), 1)
+            for i, d in enumerate(dets):
+                x1, y1, x2, y2 = d["bbox"]
+                color = (0, 255, 0) if i == 0 else (0, 180, 255)
+                cv2.rectangle(bgr, (x1, y1), (x2, y2), color, 2)
+                txt = f"{d['label']} {d['conf'] * 100:.0f}%"
+                cv2.putText(bgr, txt, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+            hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
+            cv2.rectangle(bgr, (0, 0), (fw, 26), (18, 22, 28), -1)
+            cv2.putText(bgr, hdr, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 240, 245), 1, cv2.LINE_AA)
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
+        im = Image.fromarray(frame_rgb)
+        draw = ImageDraw.Draw(im)
+        draw.line([(cx - 12, cy), (cx + 12, cy)], fill=(200, 200, 200), width=1)
+        draw.line([(cx, cy - 12), (cx, cy + 12)], fill=(200, 200, 200), width=1)
         for i, d in enumerate(dets):
             x1, y1, x2, y2 = d["bbox"]
-            color = (0, 255, 0) if i == 0 else (255, 180, 0)
-            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
-            txt = f"{d['label']} {d['conf'] * 100:.0f}%"
-            cv2.putText(canvas, txt, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
-
-        hdr = f"{'MP FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
-        cv2.rectangle(canvas, (0, 0), (fw, 26), (18, 22, 28), -1)
-        cv2.putText(canvas, hdr, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 240, 245), 1, cv2.LINE_AA)
-        return canvas
+            color = (16, 185, 129) if i == 0 else (56, 189, 248)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+            draw.text((x1 + 2, max(2, y1 - 12)), f"{d['label']} {d['conf'] * 100:.0f}%", fill=color)
+        draw.rectangle([0, 0, fw, 20], fill=(18, 22, 28))
+        hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
+        draw.text((6, 4), hdr, fill=(235, 240, 245))
+        return np.asarray(im)
 
     def _worker_loop(self) -> None:
-        cap = None
-        src_name = ""
+        reader = None
         while True:
             with self._lock:
                 mode = self._mode
@@ -385,9 +567,9 @@ class VisionController:
                 classes = self._classes
 
             if mode == "off":
-                if cap is not None:
-                    cap.release()
-                    cap = None
+                if reader is not None:
+                    reader.close()
+                    reader = None
                 self._unload_detector()
                 with self._frame_lock:
                     self._stats = {"mode": "off", "target": target, "count": 0, "labels": [], "ms": 0.0, "error": None, "ts": time.time()}
@@ -407,19 +589,22 @@ class VisionController:
                         self._mode = "off"
                     continue
 
-            if cap is None:
-                cap, src_name = self._open_frame_source()
-                if cap is None:
+            if reader is None:
+                reader, src_name = self._open_frame_source()
+                if reader is None:
                     with self._frame_lock:
                         self._stats = {"mode": mode, "target": target, "count": 0, "labels": [], "ms": 0.0, "error": "No camera/stream available", "ts": time.time()}
                     time.sleep(0.5)
                     continue
                 self.log(f"Vision reading frames from {src_name}")
 
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                cap.release()
-                cap = None
+            try:
+                frame_rgb = reader.read_rgb()
+            except Exception:
+                frame_rgb = None
+            if frame_rgb is None:
+                reader.close()
+                reader = None
                 time.sleep(0.1)
                 continue
 
@@ -427,18 +612,18 @@ class VisionController:
             try:
                 with self._lock:
                     det = self._detector
-                dets = det.detect(frame) if det is not None else []
+                dets = det.detect(frame_rgb) if det is not None else []
                 err = None
             except Exception as e:
                 dets = []
                 err = str(e)
             ms = (time.perf_counter() - t0) * 1000.0
 
-            annotated = self._draw_overlay(frame, dets, mode, target, ms)
-            ok_jpg, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            if ok_jpg:
+            annotated = self._draw_overlay(frame_rgb, dets, mode, target, ms)
+            jpg = _encode_jpeg(annotated, quality=80)
+            if jpg:
                 with self._frame_lock:
-                    self._latest_jpg = buf.tobytes()
+                    self._latest_jpg = jpg
                     self._stats = {
                         "mode": mode,
                         "target": target,
@@ -448,5 +633,4 @@ class VisionController:
                         "error": err,
                         "ts": time.time(),
                     }
-            # Cap inference rate (~15 FPS max) to keep UNO Q CPU headroom free
             time.sleep(0.06)
