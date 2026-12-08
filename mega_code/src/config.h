@@ -48,11 +48,11 @@ constexpr uint8_t MOTOR2_L_EN_PIN = 9;
 
 // --- Easy Direction Configuration ---
 // Set to true if a motor spins opposite to rover forward when given +PWM.
-constexpr bool MOTOR1_REVERSE = false;  // false = normal, true = reversed
+constexpr bool MOTOR1_REVERSE = true;  // false = normal, true = reversed
 constexpr bool MOTOR2_REVERSE = false;  // false = normal, true = reversed
 
 // --- Motor Speed & Safety Settings ---
-constexpr uint8_t DEFAULT_MOTOR_PWM = 100;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
+constexpr uint8_t DEFAULT_MOTOR_PWM = 60;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
 constexpr uint8_t MAX_MOTOR_PWM = 255;      // Upper PWM limit (0-255)
 #define MOTOR_CMD_TIMEOUT_MS 0UL            // Auto-stop timeout in ms (0 = disabled)
 
