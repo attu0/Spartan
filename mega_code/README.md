@@ -25,7 +25,7 @@ flowchart LR
    ```
 3. **Open the Serial Monitor** (`115200` baud):
    ```bash
-   pio device monitor
+   pio device monitor -b 115200
    ```
    - You should hear the **startup melody** on the buzzer (pin `10`) and see the command menu in the terminal.
    - Try typing `status`, `o 100 100` (both motors forward), `s` (stop), `r 1` (relay on), `b 1` (buzzer on), or `e` (read encoders).
