@@ -330,10 +330,10 @@
       font-weight: 600;
     }
 
-    /* PANEL 1: MODE TABS (EITHER JOYSTICK OR D-PAD) */
+    /* PANEL 1: MODE TABS (JOYSTICK, WASD, OR AUTO) */
     .control-mode-tabs {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(3, 1fr);
       gap: 6px;
       background: var(--bg-panel-sub);
       padding: 4px;
@@ -347,9 +347,9 @@
       border: 1px solid transparent;
       color: var(--text-muted);
       font-family: 'IBM Plex Sans', sans-serif;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
-      padding: 5px 8px;
+      padding: 5px 6px;
       border-radius: 4px;
       cursor: pointer;
       transition: all 0.15s;
@@ -411,6 +411,34 @@
       border: 1px dashed var(--arduino-teal);
       position: absolute;
       opacity: 0.45;
+    }
+    .joy-crosshair {
+      position: absolute;
+      inset: 14px;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .joy-crosshair::before,
+    .joy-crosshair::after {
+      content: '';
+      position: absolute;
+      background: var(--arduino-teal);
+      opacity: 0.32;
+      border-radius: 2px;
+    }
+    .joy-crosshair::before {
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      transform: translateX(-50%);
+    }
+    .joy-crosshair::after {
+      top: 50%;
+      left: 0;
+      right: 0;
+      height: 2px;
+      transform: translateY(-50%);
     }
     .joy-stick {
       width: 40px;
@@ -543,6 +571,82 @@
     .dpad-btn.stop-btn:active, .dpad-btn.stop-btn.active {
       background: var(--status-red);
       color: #FFFFFF;
+    }
+
+    /* ROVER & ARM AUTO CONTROLS */
+    .auto-panel-layout {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      width: 100%;
+      text-align: center;
+    }
+    .auto-status-row {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+    }
+    .auto-badge {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 99px;
+      background: var(--bg-brick);
+      border: 1px solid var(--border-color);
+      color: var(--text-muted);
+    }
+    .auto-badge.active {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: var(--status-green);
+      color: var(--status-green);
+    }
+    .auto-phase-txt {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .btn-auto-toggle {
+      background: var(--bg-brick);
+      color: var(--text-main);
+      border: 1.5px solid var(--arduino-teal);
+      padding: 9px 18px;
+      border-radius: 6px;
+      font-family: 'IBM Plex Sans', sans-serif;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn-auto-toggle:hover {
+      background: var(--arduino-teal-dim);
+      color: var(--arduino-teal-bright);
+    }
+    .btn-auto-toggle.active {
+      background: var(--status-green);
+      border-color: var(--status-green);
+      color: #FFFFFF;
+    }
+
+    .arm-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-arm-auto {
+      padding: 3px 9px;
+      font-size: 11px;
+    }
+    .btn-arm-auto.active {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: var(--status-green);
+      color: var(--status-green);
+    }
+    .mode-tab.auto-running {
+      color: var(--status-green);
     }
 
     /* PANEL 2: 3-DOF OPEN-LOOP SPRING-RETURN SLIDERS */
@@ -907,7 +1011,7 @@
     }
 
     /* TOUCH OPTIMIZATIONS */
-    .dpad-btn, .btn-primary, .btn-secondary, .btn-theme, .mode-tab {
+    .dpad-btn, .btn-primary, .btn-secondary, .btn-theme, .mode-tab, .btn-auto-toggle {
       touch-action: manipulation;
       -webkit-tap-highlight-color: transparent;
       white-space: nowrap;

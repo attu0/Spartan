@@ -102,6 +102,8 @@
         document.getElementById('toastAlert').classList.remove('show');
         logSerial('Sim Mode: ON — Rover, Robotic Arm & Stereo Depth/CNN sim enabled');
       } else if (!isConnected) {
+        setRoverAuto(false, true);
+        setArmAuto(false, true);
         roverState.dir = 'STOP';
         roverState.rpmL = 0;
         roverState.rpmR = 0;
@@ -135,6 +137,8 @@
     socket.on('connect', () => { setLink(true, 'UNO Q linked'); logSerial('Connected to UNO Q'); });
     socket.on('disconnect', () => {
       setLink(false, 'Link lost');
+      setRoverAuto(false, true);
+      setArmAuto(false, true);
       stopDriveLocal();
       stopArmLocal();
       logSerial('Link lost - rover & arm stop after 0.5 s without commands');
@@ -156,32 +160,52 @@
     });
     socket.on('log', m => logSerial(m));
     socket.on('cnn_result', data => applyCNNResult(data));
+    socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
+    socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
 
-    // ==================== CONTROL MODE TOGGLE (JOYSTICK vs D-PAD) ====================
+    // ==================== CONTROL MODE TOGGLE (JOYSTICK vs D-PAD vs AUTO) ====================
     const tabJoy = document.getElementById('tabJoy');
     const tabDpad = document.getElementById('tabDpad');
+    const tabAuto = document.getElementById('tabAuto');
     const joyContainer = document.getElementById('joyContainer');
     const dpadContainer = document.getElementById('dpadContainer');
+    const autoContainer = document.getElementById('autoContainer');
 
-    tabJoy.addEventListener('click', () => {
-      tabJoy.classList.add('active');
-      tabDpad.classList.remove('active');
-      joyContainer.classList.add('active-control');
-      dpadContainer.classList.remove('active-control');
+    const ROVER_MODE_TABS = [
+      { tab: tabJoy,  box: joyContainer,  manual: true },
+      { tab: tabDpad, box: dpadContainer, manual: true },
+      { tab: tabAuto, box: autoContainer, manual: false },
+    ];
+
+    ROVER_MODE_TABS.forEach(({ tab, box, manual }) => {
+      tab.addEventListener('click', () => {
+        if (manual && roverAutoActive) setRoverAuto(false);
+        ROVER_MODE_TABS.forEach(item => {
+          item.tab.classList.toggle('active', item.tab === tab);
+          item.box.classList.toggle('active-control', item.box === box);
+        });
+      });
     });
 
-    tabDpad.addEventListener('click', () => {
-      tabDpad.classList.add('active');
-      tabJoy.classList.remove('active');
-      dpadContainer.classList.add('active-control');
-      joyContainer.classList.remove('active-control');
-    });
-
-    // ==================== LOCOMOTION: D-PAD & JOYSTICK ====================
+    // ==================== LOCOMOTION: D-PAD, 4-WAY JOYSTICK & AUTO PATROL ====================
     // Board watchdog stops the rover if no "drive" arrives for 0.5 s,
     // so the current command is re-sent at 10 Hz while it is non-zero.
     let driveCmd = { linear: 0, angular: 0 };
     let driveTimer = null;
+    let roverAutoActive = false;
+    let roverAutoTimer = null;
+    let roverAutoIdx = 0;
+
+    const ROVER_AUTO_STEPS = [
+      { dir: 'FORWARD',  linear: 0.6,  angular: 0.0,  ms: 2500, label: 'Patrol: Forward' },
+      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
+      { dir: 'RIGHT',    linear: 0.0,  angular: -0.6, ms: 1200, label: 'Patrol: Turn Right' },
+      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
+      { dir: 'FORWARD',  linear: 0.6,  angular: 0.0,  ms: 2500, label: 'Patrol: Forward' },
+      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
+      { dir: 'LEFT',     linear: 0.0,  angular: 0.6,  ms: 1200, label: 'Patrol: Turn Left' },
+      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
+    ];
 
     function pushDrive() { if (isConnected) socket.emit('drive', driveCmd); }
     function setDriveCmd(linear, angular) {
@@ -199,8 +223,85 @@
       document.getElementById('roverVecTxt').textContent = 'Idle';
     }
 
+    function applyRoverMotionVisual(dir, lin, ang) {
+      roverState.dir = dir;
+      roverState.vy = lin;
+      roverState.vx = -ang;
+      roverState.rpmL = Math.round((lin - ang * 0.7) * 130);
+      roverState.rpmR = Math.round((lin + ang * 0.7) * 130);
+      document.getElementById('roverStateTxt').textContent = dir === 'STOP' ? (roverAutoActive ? 'AUTO' : 'Standby') : (roverAutoActive ? `AUTO · ${dir}` : dir);
+      document.getElementById('roverVecTxt').textContent = dir === 'STOP' ? 'Idle' : dir;
+    }
+
+    function updateRoverAutoUI(active, phaseText) {
+      const btn = document.getElementById('roverAutoBtn');
+      const badge = document.getElementById('roverAutoBadge');
+      const phase = document.getElementById('roverAutoPhase');
+      btn.classList.toggle('active', active);
+      btn.textContent = active ? '⏹ Stop Auto Patrol' : '🤖 Start Auto Patrol';
+      badge.classList.toggle('active', active);
+      badge.textContent = active ? 'AUTO: ON' : 'AUTO: OFF';
+      phase.textContent = phaseText || (active ? 'Autonomous patrol running' : 'Ready for autonomous patrol');
+      tabAuto.classList.toggle('auto-running', active);
+    }
+
+    function runRoverAutoSimStep() {
+      if (!roverAutoActive || isConnected) return;
+      const step = ROVER_AUTO_STEPS[roverAutoIdx % ROVER_AUTO_STEPS.length];
+      roverAutoIdx = (roverAutoIdx + 1) % ROVER_AUTO_STEPS.length;
+      applyRoverMotionVisual(step.dir, step.linear, step.angular);
+      updateRoverAutoUI(true, step.label);
+      roverAutoTimer = setTimeout(runRoverAutoSimStep, step.ms);
+    }
+
+    function applyRemoteRoverAuto(data) {
+      if (!data) return;
+      roverAutoActive = !!data.active;
+      clearTimeout(roverAutoTimer);
+      roverAutoTimer = null;
+      if (roverAutoActive) {
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        applyRoverMotionVisual(data.dir || 'STOP', Number(data.linear || 0), Number(data.angular || 0));
+        updateRoverAutoUI(true, data.phase || 'Autonomous patrol running');
+      } else {
+        updateRoverAutoUI(false, 'Ready for autonomous patrol');
+        if (!joyDragging && heldKeys.size === 0) stopDriveLocal();
+      }
+    }
+
+    function setRoverAuto(enabled, silent = false) {
+      clearTimeout(roverAutoTimer);
+      roverAutoTimer = null;
+      if (enabled && !requireActiveHardware()) return;
+      roverAutoActive = !!enabled;
+
+      if (roverAutoActive) {
+        heldKeys.clear();
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        driveCmd = { linear: 0, angular: 0 };
+        if (isConnected) {
+          socket.emit('rover_auto', { enabled: true });
+          updateRoverAutoUI(true, 'Starting autonomous patrol…');
+        } else {
+          roverAutoIdx = 0;
+          runRoverAutoSimStep();
+        }
+        if (!silent) logSerial('Rover Auto Patrol: ON');
+      } else {
+        if (isConnected && !silent) socket.emit('rover_auto', { enabled: false });
+        updateRoverAutoUI(false, 'Ready for autonomous patrol');
+        stopDriveLocal();
+        if (!silent) logSerial('Rover Auto Patrol: OFF');
+      }
+    }
+
+    document.getElementById('roverAutoBtn').addEventListener('click', () => {
+      setRoverAuto(!roverAutoActive);
+    });
+
     function setRoverDrive(dir) {
       if (!requireActiveHardware()) return;
+      if (roverAutoActive) setRoverAuto(false);
       roverState.dir = dir;
       // linear: +forward, angular: +left (matches main.py)
       let lin = 0, ang = 0;
@@ -216,6 +317,8 @@
     }
 
     function emergencyStop() {
+      setRoverAuto(false, true);
+      setArmAuto(false, true);
       stopDriveLocal();
       stopArmLocal();
       if (isConnected) socket.emit('estop', {});
@@ -263,38 +366,52 @@
     window.addEventListener('blur', () => { heldKeys.clear(); if (driveTimer) emergencyStop(); });
     document.addEventListener('visibilitychange', () => { if (document.hidden && driveTimer) emergencyStop(); });
 
-    // 360 Virtual Joystick
+    // 4-Way Cardinal Virtual Joystick (Up, Down, Left, Right only — no diagonals)
     const joyBase = document.getElementById('joyBase');
     const joyStick = document.getElementById('joyStick');
+    const JOY_DEADZONE = 0.15;
     let joyDragging = false;
 
     function handleJoyMove(clientX, clientY) {
       if (!joyDragging) return;
       if (!requireActiveHardware()) { joyDragging = false; return; }
+      if (roverAutoActive) setRoverAuto(false);
       const rect = joyBase.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
       const maxR = rect.width * 0.32;          // travel radius scales with the pad size
       let dx = clientX - cx;
       let dy = clientY - cy;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxR) {
-        dx = (dx / dist) * maxR;
-        dy = (dy / dist) * maxR;
+
+      // Restrict strictly to Up/Down OR Left/Right (no diagonals)
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        dy = 0;
+        dx = Math.max(-maxR, Math.min(maxR, dx));
+      } else {
+        dx = 0;
+        dy = Math.max(-maxR, Math.min(maxR, dy));
       }
+
       joyStick.style.transform = `translate(${dx}px, ${dy}px)`;
 
-      const nx = +(dx / maxR).toFixed(2);
-      const ny = +(-dy / maxR).toFixed(2);
+      let nx = +(dx / maxR).toFixed(2);
+      let ny = +(-dy / maxR).toFixed(2);
+      if (Math.abs(nx) < JOY_DEADZONE) nx = 0;
+      if (Math.abs(ny) < JOY_DEADZONE) ny = 0;
 
       roverState.vx = nx;
       roverState.vy = ny;
       roverState.rpmL = Math.round((ny + nx * 0.7) * 130);
       roverState.rpmR = Math.round((ny - nx * 0.7) * 130);
-      roverState.dir = Math.hypot(nx, ny) > 0.1 ? 'JOYSTICK' : 'STOP';
 
-      document.getElementById('roverStateTxt').textContent = roverState.dir;
-      document.getElementById('roverVecTxt').textContent = `VEC: ${nx}, ${ny}`;
+      if (ny > 0) roverState.dir = 'FORWARD';
+      else if (ny < 0) roverState.dir = 'BACKWARD';
+      else if (nx < 0) roverState.dir = 'LEFT';
+      else if (nx > 0) roverState.dir = 'RIGHT';
+      else roverState.dir = 'STOP';
+
+      document.getElementById('roverStateTxt').textContent = roverState.dir === 'STOP' ? 'Standby' : roverState.dir;
+      document.getElementById('roverVecTxt').textContent = roverState.dir === 'STOP' ? 'Idle' : `${roverState.dir} (${nx}, ${ny})`;
       setDriveCmd(ny, -nx);   // linear = forward, angular = left
     }
 
@@ -315,7 +432,7 @@
     window.addEventListener('pointerup', resetJoystick);
     window.addEventListener('pointercancel', resetJoystick);
 
-    // ==================== PANEL 2: ROBOTIC ARM (3-DOF SPRING-RETURN SLIDERS) ====================
+    // ==================== PANEL 2: ROBOTIC ARM (3-DOF SPRING-RETURN SLIDERS & AUTO SWEEP) ====================
     const ARM_SLIDERS = [
       { key: 'base',        trackId: 'baseJoyTrack',     knobId: 'baseJoyKnob',     txtId: 'dirBaseTxt',     pos: 'RIGHT', neg: 'LEFT' },
       { key: 'shoulder',    trackId: 'shoulderJoyTrack', knobId: 'shoulderJoyKnob', txtId: 'dirShoulderTxt', pos: 'UP',    neg: 'DOWN' },
@@ -323,9 +440,21 @@
     ];
     let activeArmSlider = null;
     let armTimer = null;
+    let armAutoActive = false;
+    let armAutoTimer = null;
+    let armAutoIdx = 0;
+
+    const ARM_AUTO_STEPS = [
+      { base: 0.6,  shoulder: 0.4,  endEffector: 0.5,  ms: 1400, label: 'Sweep Right' },
+      { base: 0.0,  shoulder: -0.5, endEffector: -0.6, ms: 1200, label: 'Dip & Scan' },
+      { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: 600,  label: 'Hold Frame' },
+      { base: -0.6, shoulder: 0.5,  endEffector: 0.6,  ms: 1400, label: 'Sweep Left' },
+      { base: 0.0,  shoulder: -0.4, endEffector: -0.5, ms: 1200, label: 'Dip & Scan' },
+      { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: 600,  label: 'Hold Frame' },
+    ];
 
     function pushArmDir() {
-      if (isConnected) socket.emit('arm_dir', armDir);
+      if (isConnected && !armAutoActive) socket.emit('arm_dir', armDir);
     }
 
     function updateArmDirUI() {
@@ -340,12 +469,93 @@
       });
     }
 
+    function syncArmKnobsToDir() {
+      ARM_SLIDERS.forEach(({ key, trackId, knobId }) => {
+        const track = document.getElementById(trackId);
+        const knob = document.getElementById(knobId);
+        const maxX = Math.max(20, track.getBoundingClientRect().width / 2 - 18);
+        const dx = Math.max(-maxX, Math.min(maxX, (armDir[key] || 0) * maxX));
+        knob.style.transform = `translateX(${dx}px)`;
+      });
+    }
+
+    function updateArmAutoUI(active, phaseText) {
+      const btn = document.getElementById('armAutoBtn');
+      const dot = document.getElementById('armDot');
+      const txt = document.getElementById('armStateTxt');
+      btn.classList.toggle('active', active);
+      btn.textContent = active ? '⏹ Auto' : '🤖 Auto';
+      dot.classList.toggle('green', active);
+      txt.textContent = active ? `Auto · ${phaseText || 'Sweep'}` : 'Manual';
+    }
+
+    function runArmAutoSimStep() {
+      if (!armAutoActive || isConnected) return;
+      const step = ARM_AUTO_STEPS[armAutoIdx % ARM_AUTO_STEPS.length];
+      armAutoIdx = (armAutoIdx + 1) % ARM_AUTO_STEPS.length;
+      armDir.base = step.base;
+      armDir.shoulder = step.shoulder;
+      armDir.endEffector = step.endEffector;
+      updateArmDirUI();
+      syncArmKnobsToDir();
+      updateArmAutoUI(true, step.label);
+      armAutoTimer = setTimeout(runArmAutoSimStep, step.ms);
+    }
+
+    function applyRemoteArmAuto(data) {
+      if (!data) return;
+      armAutoActive = !!data.active;
+      clearTimeout(armAutoTimer);
+      armAutoTimer = null;
+      if (armAutoActive) {
+        if (armTimer) { clearInterval(armTimer); armTimer = null; }
+        armDir.base = Number(data.base || 0);
+        armDir.shoulder = Number(data.shoulder || 0);
+        armDir.endEffector = Number(data.endEffector || 0);
+        updateArmDirUI();
+        syncArmKnobsToDir();
+        updateArmAutoUI(true, data.phase || 'Sweep');
+      } else {
+        updateArmAutoUI(false);
+        if (!activeArmSlider) stopArmLocal();
+      }
+    }
+
+    function setArmAuto(enabled, silent = false) {
+      clearTimeout(armAutoTimer);
+      armAutoTimer = null;
+      if (enabled && !requireActiveHardware()) return;
+      armAutoActive = !!enabled;
+
+      if (armAutoActive) {
+        activeArmSlider = null;
+        if (armTimer) { clearInterval(armTimer); armTimer = null; }
+        if (isConnected) {
+          socket.emit('arm_auto', { enabled: true });
+          updateArmAutoUI(true, 'Starting');
+        } else {
+          armAutoIdx = 0;
+          runArmAutoSimStep();
+        }
+        if (!silent) logSerial('Robotic Arm Auto Sweep: ON');
+      } else {
+        if (isConnected && !silent) socket.emit('arm_auto', { enabled: false });
+        updateArmAutoUI(false);
+        stopArmLocal();
+        if (!silent) logSerial('Robotic Arm Auto Sweep: OFF');
+      }
+    }
+
+    document.getElementById('armAutoBtn').addEventListener('click', () => {
+      setArmAuto(!armAutoActive);
+    });
+
     function syncArmStream() {
       updateArmDirUI();
       pushArmDir();
       const moving = armDir.base !== 0 || armDir.shoulder !== 0 || armDir.endEffector !== 0;
-      if (moving && !armTimer) armTimer = setInterval(pushArmDir, 100);
-      if (!moving && armTimer) { clearInterval(armTimer); armTimer = null; }
+      if (moving && !armTimer && !armAutoActive) armTimer = setInterval(pushArmDir, 100);
+      if ((!moving || armAutoActive) && armTimer) { clearInterval(armTimer); armTimer = null; }
     }
 
     function stopArmLocal() {
@@ -388,6 +598,7 @@
       const knob = document.getElementById(knobId);
       track.addEventListener('pointerdown', (e) => {
         e.preventDefault();
+        if (armAutoActive) setArmAuto(false);
         if (track.setPointerCapture) track.setPointerCapture(e.pointerId);
         activeArmSlider = { key, track, knob };
         knob.classList.add('dragging');

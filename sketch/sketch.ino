@@ -10,65 +10,88 @@
 Arduino_LED_Matrix matrix;
 
 // ============================================================
-// CNC SHIELD
+// ROBOTIC ARM — CNC SHIELD V3
+//
+// The web UI has three open-loop sliders (Base / Shoulder / End Effector).
+// They map onto the same hardware the old Uno sketch used:
+//
+//   UI slider       CNC driver            old serial command
+//   -------------   -------------------   ------------------
+//   Base            X  (Driver 1)         B<steps>
+//   End Effector    Y  (Driver 2, "hand") H<steps>
+//   Shoulder        Z + A (Drivers 3+4)   U<steps>   (counter-rotating pair)
+//
+// main.py sends a direction (-1, 0, +1) every 100 ms while a slider is held
+// (and once per step in Auto Sweep). The motor keeps stepping until it is
+// told to stop, or until no command has arrived for ARM_CMD_TIMEOUT_MS.
 // ============================================================
 
 CNCShield cnc_shield;
 
-StepperMotor *motorX; // X-axis (Driver 1)
-StepperMotor *motorY; // Y-axis (Driver 2)
-StepperMotor *motorZ; // Z-axis (Driver 3 - Shoulder Side 1)
+StepperMotor *motorX; // Base      (Driver 1)
+StepperMotor *motorY; // Hand      (Driver 2) -> UI "End Effector"
+StepperMotor *motorZ; // Shoulder  (Driver 3, side 1)
 
-// ============================================================
-// A AXIS — driven directly, bypassing CNCShield (library only
-// supports 3 motors). Standard CNC Shield V3 A-axis pins.
-// ============================================================
-
+// A axis (Driver 4, shoulder side 2) is driven directly: the CNCShield
+// library only supports 3 motors. Standard CNC Shield V3 pins.
 #define A_STEP_PIN 12
 #define A_DIR_PIN  13
 
-// ============================================================
-// BASE AXIS (open-loop stepper direction; set spare pins if wired)
-// ============================================================
+// If a slider moves its joint the wrong way, flip the matching flag to 1.
+#define INVERT_BASE      0
+#define INVERT_HAND      0
+#define INVERT_SHOULDER  0
 
-#define BASE_STEP_PIN -1
-#define BASE_DIR_PIN  -1
+// 0 = UI "End Effector" slider drives the Y (hand) stepper, like the old
+//     'H' command.
+// 1 = UI "End Effector" slider jogs the D9 positional servo instead.
+#define EE_USES_SERVO 0
 
-// ============================================================
-// SERVO (180° positional, standard servo) — 3rd DOF (End Effector)
-// ============================================================
-
+// Servo on D9 (CNC shield X-limit header). Always attached; used as the
+// End Effector only when EE_USES_SERVO = 1, otherwise via set_servo_angle().
 #define SERVO_PIN 9
-
 const unsigned long END_EFF_STEP_MS = 25;
-
 Servo endEffectorServo;
-int servoAngle = 75;                // current angle, for UI/jogging state
+int servoAngle = 75;
 
-// ============================================================
-// MOTOR STEP TIMING (smaller = faster, in microseconds)
-// ============================================================
+// Step interval in microseconds (smaller = faster). Same as the old sketch.
+const unsigned long STEP_DELAY_US = 1500;
 
-const int STEP_DELAY_US = 1500;
+// Safety backstop on the MCU: if the Python side dies mid-move, stop the arm.
+// Must be longer than the longest Auto Sweep step (1.4 s).
+const unsigned long ARM_CMD_TIMEOUT_MS = 2000;
 
-unsigned long lastStepMicrosX = 0;
-unsigned long lastStepMicrosY = 0;
-unsigned long lastStepMicrosZ = 0;
-unsigned long lastStepMicrosA = 0;
 unsigned long lastStepMicrosBase = 0;
+unsigned long lastStepMicrosHand = 0;
+unsigned long lastStepMicrosShoulder = 0;
 unsigned long lastEndEffMs = 0;
+unsigned long lastArmCmdMs = 0;
 
-// ============================================================
-// CURRENT MOTOR STATE (-1, 0, 1)
-// ============================================================
-
-int directionX = 0;
-int directionY = 0;
-int directionZ = 0;
-int directionA = 0;
+// Current joint direction: -1, 0, +1
 int directionBase = 0;
-int directionE = 0;
+int directionHand = 0;
+int directionShoulder = 0;
+int directionE = 0;       // servo jog (only used when EE_USES_SERVO = 1)
 int pumpState = 0;
+
+// Forward declarations (Bridge.provide below references them before definition)
+void set_joint_base(int direction);
+void stop_joint_base();
+void set_joint_hand(int direction);
+void stop_joint_hand();
+void set_joint_za(int direction);
+void stop_joint_za();
+int  get_joint_za();
+void set_end_effector_dir(int direction);
+void stop_all();
+int  get_motor_x();
+int  get_motor_y();
+void set_servo_angle(int angle);
+int  get_servo_angle();
+void bridge_drive(float left, float right);
+void bridge_arm(int base, int shoulder, int elbow);
+void bridge_pump(int on);
+int  clampDirection(int direction);
 
 // ============================================================
 // IMU (HW-290: accel/gyro @0x68 + magnetometer @0x2C) + Madgwick
@@ -276,10 +299,8 @@ void gpsTask() {
 void setup() {
   Bridge.begin();   // must come first, before any Bridge.provide()
 
-  // Initialize the onboard 8x13 LED matrix
+  // Onboard 8x13 LED matrix
   matrix.begin();
-
-  // Load the animation sequence into the matrix buffer
   matrix.loadSequence(animation);
 
   pinMode(A_STEP_PIN, OUTPUT);
@@ -287,15 +308,8 @@ void setup() {
   digitalWrite(A_STEP_PIN, LOW);
   digitalWrite(A_DIR_PIN, LOW);
 
-  if (BASE_STEP_PIN >= 0 && BASE_DIR_PIN >= 0) {
-    pinMode(BASE_STEP_PIN, OUTPUT);
-    pinMode(BASE_DIR_PIN, OUTPUT);
-    digitalWrite(BASE_STEP_PIN, LOW);
-    digitalWrite(BASE_DIR_PIN, LOW);
-  }
-
   cnc_shield.begin();
-  cnc_shield.enable(); // Enables all 4 drivers (Pin 8 LOW)
+  cnc_shield.enable(); // Enables all 4 drivers (Pin 8 LOW) — also holds the arm in place
 
   motorX = cnc_shield.get_motor(0);
   motorY = cnc_shield.get_motor(1);
@@ -304,36 +318,37 @@ void setup() {
   endEffectorServo.attach(SERVO_PIN);
   endEffectorServo.write(servoAngle);
 
-  Bridge.provide("set_motor_x", set_motor_x);
-  Bridge.provide("set_motor_y", set_motor_y);
-
+  // ---- Arm joints (these are what main.py calls for the UI sliders) ----
   Bridge.provide("set_joint_base", set_joint_base);
   Bridge.provide("stop_joint_base", stop_joint_base);
 
-  Bridge.provide("set_joint_za", set_joint_za);
+  Bridge.provide("set_joint_za", set_joint_za);          // shoulder (Z + A)
   Bridge.provide("stop_joint_za", stop_joint_za);
   Bridge.provide("get_joint_za", get_joint_za);
 
   Bridge.provide("set_end_effector_dir", set_end_effector_dir);
 
-  Bridge.provide("stop_motor_x", stop_motor_x);
-  Bridge.provide("stop_motor_y", stop_motor_y);
+  // Raw per-axis access: X = base, Y = hand (handy for testing)
+  Bridge.provide("set_motor_x", set_joint_base);
+  Bridge.provide("stop_motor_x", stop_joint_base);
+  Bridge.provide("get_motor_x", get_motor_x);
+  Bridge.provide("set_motor_y", set_joint_hand);
+  Bridge.provide("stop_motor_y", stop_joint_hand);
+  Bridge.provide("get_motor_y", get_motor_y);
 
   Bridge.provide("stop_all", stop_all);
-
-  Bridge.provide("get_motor_x", get_motor_x);
-  Bridge.provide("get_motor_y", get_motor_y);
 
   Bridge.provide("set_servo_angle", set_servo_angle);
   Bridge.provide("get_servo_angle", get_servo_angle);
 
-  // Compatibility wrappers for high-level rover commands
-  Bridge.provide("drive", bridge_drive);
+  // Compatibility wrappers
+  Bridge.provide("drive", bridge_drive);   // no-op: rover is not on this board
   Bridge.provide("arm", bridge_arm);
   Bridge.provide("pump", bridge_pump);
 
-  // Sensors last: the IMU gyro-bias / mag-calibration / warm-up below takes a few seconds,
-  // and the motor handlers above are already registered by then.
+  // Sensors last: IMU gyro-bias / mag-calibration / warm-up takes several
+  // seconds (about 20 s with IMU_CALIBRATE_MAG = 1) during which no arm
+  // command is served.
   gpsBegin();
   imuBegin();
 }
@@ -342,158 +357,143 @@ void setup() {
 // MAIN LOOP — must run continuously to pulse steps
 // ============================================================
 
-void loop() {
-
-  // Sensors first: GPS bytes must be drained often, and the IMU is paced with millis().
-  gpsTask();
-  imuTask();
-
-  // Plays through one iteration of the loaded sequence using the per-frame delay (500 ms)
-  matrix.playSequence();
-
+void armTask() {
   unsigned long now = micros();
 
-  if (directionX != 0 && (now - lastStepMicrosX >= (unsigned long)STEP_DELAY_US)) {
-    lastStepMicrosX = now;
+  // Base (X)
+  if (directionBase != 0 && (now - lastStepMicrosBase >= STEP_DELAY_US)) {
+    lastStepMicrosBase = now;
     motorX->step();
   }
 
-  if (directionY != 0 && (now - lastStepMicrosY >= (unsigned long)STEP_DELAY_US)) {
-    lastStepMicrosY = now;
+  // Hand / End Effector (Y)
+  if (directionHand != 0 && (now - lastStepMicrosHand >= STEP_DELAY_US)) {
+    lastStepMicrosHand = now;
     motorY->step();
   }
 
-  if (directionZ != 0 && (now - lastStepMicrosZ >= (unsigned long)STEP_DELAY_US)) {
-    lastStepMicrosZ = now;
+  // Shoulder: Z and A pulse together so the pair never drifts out of step
+  if (directionShoulder != 0 && (now - lastStepMicrosShoulder >= STEP_DELAY_US)) {
+    lastStepMicrosShoulder = now;
     motorZ->step();
-  }
-
-  if (directionA != 0 && (now - lastStepMicrosA >= (unsigned long)STEP_DELAY_US)) {
-    lastStepMicrosA = now;
     digitalWrite(A_STEP_PIN, HIGH);
     delayMicroseconds(10);
     digitalWrite(A_STEP_PIN, LOW);
   }
 
-  if (BASE_STEP_PIN >= 0 && BASE_DIR_PIN >= 0 &&
-      directionBase != 0 && (now - lastStepMicrosBase >= (unsigned long)STEP_DELAY_US)) {
-    lastStepMicrosBase = now;
-    digitalWrite(BASE_STEP_PIN, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(BASE_STEP_PIN, LOW);
-  }
-
-  // Open-loop End Effector jogging: steps servo smoothly while joystick is held
   unsigned long nowMs = millis();
+
+  // Servo jog (only when the End Effector slider is mapped to the servo)
   if (directionE != 0 && (nowMs - lastEndEffMs >= END_EFF_STEP_MS)) {
     lastEndEffMs = nowMs;
     set_servo_angle(servoAngle + directionE * 2);
   }
-}
 
-// ============================================================
-// SET MOTOR (direction: -1, 0, 1) — X and Y, independent
-// ============================================================
-
-void set_motor_x(int direction) {
-  direction = clampDirection(direction);
-  directionX = direction;
-  if (directionX > 0) {
-    motorX->set_dir(CLOCKWISE);
-  } else if (directionX < 0) {
-    motorX->set_dir(COUNTER);
+  // MCU-side watchdog
+  bool moving = directionBase || directionHand || directionShoulder || directionE;
+  if (moving && (nowMs - lastArmCmdMs > ARM_CMD_TIMEOUT_MS)) {
+    stop_all();
   }
 }
 
-void set_motor_y(int direction) {
-  direction = clampDirection(direction);
-  directionY = direction;
-  if (directionY > 0) {
-    motorY->set_dir(CLOCKWISE);
-  } else if (directionY < 0) {
-    motorY->set_dir(COUNTER);
-  }
+void loop() {
+  // Sensors first: GPS bytes must be drained often, and the IMU is paced with millis().
+  gpsTask();
+  imuTask();
+
+  // Plays one pass of the loaded sequence (500 ms per frame)
+  matrix.playSequence();
+
+  armTask();
 }
 
 // ============================================================
-// BASE JOINT CONTROL (open-loop direction: -1, 0, 1)
+// JOINT CONTROL (direction: -1, 0, +1)
+// Positive = CLOCKWISE, same convention as the old Uno sketch.
 // ============================================================
 
+static void setStepperDir(StepperMotor *m, int direction, bool invert) {
+  bool cw = (direction > 0) != invert;
+  m->set_dir(cw ? CLOCKWISE : COUNTER);
+}
+
+// Base (X axis) — UI "Base" slider
 void set_joint_base(int direction) {
-  directionBase = clampDirection(direction);
-  if (BASE_DIR_PIN >= 0) {
-    if (directionBase > 0) digitalWrite(BASE_DIR_PIN, HIGH);
-    else if (directionBase < 0) digitalWrite(BASE_DIR_PIN, LOW);
+  direction = clampDirection(direction);
+  if (direction != 0) {
+    setStepperDir(motorX, direction, INVERT_BASE);
+    lastArmCmdMs = millis();
   }
+  directionBase = direction;
 }
 
 void stop_joint_base() {
   directionBase = 0;
 }
 
-// ============================================================
-// JOINT CONTROL — Z and A face each other and must counter-
-// rotate to move the shared link in one direction.
-// ============================================================
+// Hand (Y axis) — UI "End Effector" slider when EE_USES_SERVO = 0
+void set_joint_hand(int direction) {
+  direction = clampDirection(direction);
+  if (direction != 0) {
+    setStepperDir(motorY, direction, INVERT_HAND);
+    lastArmCmdMs = millis();
+  }
+  directionHand = direction;
+}
 
+void stop_joint_hand() {
+  directionHand = 0;
+}
+
+// Shoulder (Z + A) — UI "Shoulder" slider. Z and A face each other and
+// must counter-rotate to move the shared link in one direction.
 void set_joint_za(int direction) {
   direction = clampDirection(direction);
-
-  directionZ = direction;
-  directionA = -direction;   // A always spins opposite to Z
-
-  if (direction > 0) {
-    motorZ->set_dir(CLOCKWISE);
-    digitalWrite(A_DIR_PIN, LOW);   // Opposite of Z
-  } else if (direction < 0) {
-    motorZ->set_dir(COUNTER);
-    digitalWrite(A_DIR_PIN, HIGH);  // Opposite of Z
+  if (direction != 0) {
+    bool cw = (direction > 0) != INVERT_SHOULDER;
+    motorZ->set_dir(cw ? CLOCKWISE : COUNTER);
+    digitalWrite(A_DIR_PIN, cw ? LOW : HIGH);   // always opposite to Z
+    lastArmCmdMs = millis();
   }
+  directionShoulder = direction;
 }
 
 void stop_joint_za() {
-  directionZ = 0;
-  directionA = 0;
+  directionShoulder = 0;
 }
 
 int get_joint_za() {
-  return directionZ;
+  return directionShoulder;
+}
+
+// UI "End Effector" slider
+void set_end_effector_dir(int direction) {
+  direction = clampDirection(direction);
+#if EE_USES_SERVO
+  directionE = direction;
+  if (direction != 0) lastArmCmdMs = millis();
+#else
+  set_joint_hand(direction);
+#endif
 }
 
 // ============================================================
-// STOP INDIVIDUAL MOTORS (X, Y only — Z/A stop via joint)
-// ============================================================
-
-void stop_motor_x() {
-  directionX = 0;
-}
-
-void stop_motor_y() {
-  directionY = 0;
-}
-
-// ============================================================
-// STOP ALL
+// STOP ALL / GET STATE
 // ============================================================
 
 void stop_all() {
-  stop_motor_x();
-  stop_motor_y();
-  stop_joint_base();
-  stop_joint_za();
+  directionBase = 0;
+  directionHand = 0;
+  directionShoulder = 0;
   directionE = 0;
   pumpState = 0;
 }
 
-// ============================================================
-// GET STATE
-// ============================================================
-
-int get_motor_x() { return directionX; }
-int get_motor_y() { return directionY; }
+int get_motor_x() { return directionBase; }
+int get_motor_y() { return directionHand; }
 
 // ============================================================
-// SERVO CONTROL (180° positional 3rd joint / End Effector)
+// SERVO (D9, positional)
 // ============================================================
 
 void set_servo_angle(int angle) {
@@ -501,10 +501,6 @@ void set_servo_angle(int angle) {
   if (angle > 180) angle = 180;
   servoAngle = angle;
   endEffectorServo.write(servoAngle);
-}
-
-void set_end_effector_dir(int direction) {
-  directionE = clampDirection(direction);
 }
 
 int get_servo_angle() {
@@ -515,22 +511,16 @@ int get_servo_angle() {
 // HIGH-LEVEL BRIDGE WRAPPERS
 // ============================================================
 
+// The CNC shield now belongs to the arm, so rover "drive" does nothing here
+// (it used to step X/Y, which are the arm's base and hand).
 void bridge_drive(float left, float right) {
-  int dirL = (left > 0.15f) ? 1 : ((left < -0.15f) ? -1 : 0);
-  int dirR = (right > 0.15f) ? 1 : ((right < -0.15f) ? -1 : 0);
-  set_motor_x(dirL);
-  set_motor_y(dirR);
+  (void)left;
+  (void)right;
 }
 
 void bridge_arm(int base, int shoulder, int elbow) {
-  (void)base;
-  if (shoulder > 90) {
-    set_joint_za(1);
-  } else if (shoulder < 90) {
-    set_joint_za(-1);
-  } else {
-    stop_joint_za();
-  }
+  set_joint_base(base > 90 ? 1 : (base < 90 ? -1 : 0));
+  set_joint_za(shoulder > 90 ? 1 : (shoulder < 90 ? -1 : 0));
   set_servo_angle(elbow);
 }
 

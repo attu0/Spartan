@@ -57,8 +57,32 @@ state = {
     "last_cmd": 0.0,
     "arm_dir": [0, 0, 0], # open-loop direction (-1, 0, 1): base, shoulder, end_effector
     "last_arm_cmd": 0.0,
+    "rover_auto": False,
+    "arm_auto": False,
+    "rover_auto_token": 0,
+    "arm_auto_token": 0,
 }
 lock = threading.Lock()
+
+ROVER_AUTO_STEPS = [
+    {"dir": "FORWARD",  "linear": 0.6,  "angular": 0.0,  "duration": 2.5, "label": "Patrol: Forward"},
+    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
+    {"dir": "RIGHT",    "linear": 0.0,  "angular": -0.6, "duration": 1.2, "label": "Patrol: Turn Right"},
+    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
+    {"dir": "FORWARD",  "linear": 0.6,  "angular": 0.0,  "duration": 2.5, "label": "Patrol: Forward"},
+    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
+    {"dir": "LEFT",     "linear": 0.0,  "angular": 0.6,  "duration": 1.2, "label": "Patrol: Turn Left"},
+    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
+]
+
+ARM_AUTO_STEPS = [
+    {"base": 0.6,  "shoulder": 0.4,  "endEffector": 0.5,  "duration": 1.4, "label": "Sweep Right"},
+    {"base": 0.0,  "shoulder": -0.5, "endEffector": -0.6, "duration": 1.2, "label": "Dip & Scan"},
+    {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": 0.6, "label": "Hold Frame"},
+    {"base": -0.6, "shoulder": 0.5,  "endEffector": 0.6,  "duration": 1.4, "label": "Sweep Left"},
+    {"base": 0.0,  "shoulder": -0.4, "endEffector": -0.5, "duration": 1.2, "label": "Dip & Scan"},
+    {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": 0.6, "label": "Hold Frame"},
+]
 
 # Latest sensor data pushed up from the MCU sketch (Bridge.notify -> Bridge.provide below)
 IMU_STALE_S = 2.0         # IMU is ~16 Hz, so 2 s of silence means it is gone
@@ -102,16 +126,22 @@ def wheel_speeds(linear, angular):
     return left, right
 
 
+def drive_rover(left, right):
+    """Hook for the rover base (-1..1 per side). Intentionally empty on the UNO Q:
+    the CNC shield's X/Y drivers now belong to the robotic arm (base / hand), so
+    calling set_motor_x / set_motor_y here would move the arm. Wire this to the
+    Mega rover controller (pyserial) when it is integrated."""
+    pass
+
+
 def apply_drive():
     left, right = wheel_speeds(state["linear"], state["angular"])
-    mcu("set_motor_x", _dir_from_val(left))
-    mcu("set_motor_y", _dir_from_val(right))
+    drive_rover(left, right)
 
 
 def stop_motors():
     state["linear"] = state["angular"] = 0.0
-    mcu("stop_motor_x")
-    mcu("stop_motor_y")
+    drive_rover(0.0, 0.0)
 
 
 def stop_arm():
@@ -121,33 +151,8 @@ def stop_arm():
     mcu("set_end_effector_dir", 0)
 
 
-# ---------------- Socket handlers ----------------
-def on_drive(sid, data):
-    with lock:
-        state["linear"] = max(-1.0, min(1.0, float(data.get("linear", 0))))
-        state["angular"] = max(-1.0, min(1.0, float(data.get("angular", 0))))
-        state["last_cmd"] = time.time()
-        apply_drive()
-
-
-def on_estop(sid, data):
-    with lock:
-        stop_motors()
-        stop_arm()
-        mcu("stop_all")
-    log("E-STOP")
-
-
-def on_arm_dir(sid, data):
-    """Open-loop direction control (-1, 0, 1) for Base, Shoulder, End Effector."""
-    dir_b = _dir_from_val(float(data.get("base", 0)))
-    dir_s = _dir_from_val(float(data.get("shoulder", 0)))
-    dir_e = _dir_from_val(float(data.get("endEffector", 0)))
-
-    with lock:
-        state["arm_dir"] = [dir_b, dir_s, dir_e]
-        state["last_arm_cmd"] = time.time()
-
+def _apply_arm_dirs(dir_b, dir_s, dir_e):
+    """Send open-loop arm joint directions (-1, 0, 1) to the MCU."""
     if dir_b != 0:
         mcu("set_joint_base", dir_b)
     else:
@@ -159,6 +164,159 @@ def on_arm_dir(sid, data):
         mcu("stop_joint_za")
 
     mcu("set_end_effector_dir", dir_e)
+
+
+def _send_ui_safe(event, payload):
+    try:
+        web_ui.send_message(event, payload)
+    except Exception:
+        pass
+
+
+def _run_auto_sequence(flag_key, token_key, token, steps, apply_step, refresh_ts, status_event):
+    """Run a repeating autonomous step sequence until disabled or superseded by token."""
+    idx = 0
+    while True:
+        with lock:
+            if not state[flag_key] or state[token_key] != token:
+                return
+            step = steps[idx % len(steps)]
+            idx += 1
+            payload = apply_step(step)
+            refresh_ts()
+        _send_ui_safe(status_event, payload)
+
+        end_t = time.monotonic() + step["duration"]
+        while time.monotonic() < end_t:
+            time.sleep(min(0.1, max(0.0, end_t - time.monotonic())))
+            with lock:
+                if not state[flag_key] or state[token_key] != token:
+                    return
+                refresh_ts()
+
+
+# ---------------- Socket handlers ----------------
+def on_drive(sid, data):
+    with lock:
+        was_auto = state["rover_auto"]
+        if was_auto:
+            state["rover_auto"] = False
+            state["rover_auto_token"] += 1
+        state["linear"] = max(-1.0, min(1.0, float(data.get("linear", 0))))
+        state["angular"] = max(-1.0, min(1.0, float(data.get("angular", 0))))
+        state["last_cmd"] = time.time()
+        apply_drive()
+    if was_auto:
+        _send_ui_safe("rover_auto_state", {"active": False})
+
+
+def on_estop(sid, data):
+    with lock:
+        state["rover_auto"] = False
+        state["arm_auto"] = False
+        state["rover_auto_token"] += 1
+        state["arm_auto_token"] += 1
+        stop_motors()
+        stop_arm()
+        mcu("stop_all")
+    _send_ui_safe("rover_auto_state", {"active": False})
+    _send_ui_safe("arm_auto_state", {"active": False})
+    log("E-STOP")
+
+
+def on_arm_dir(sid, data):
+    """Open-loop direction control (-1, 0, 1) for Base, Shoulder, End Effector."""
+    dir_b = _dir_from_val(float(data.get("base", 0)))
+    dir_s = _dir_from_val(float(data.get("shoulder", 0)))
+    dir_e = _dir_from_val(float(data.get("endEffector", 0)))
+
+    with lock:
+        was_auto = state["arm_auto"]
+        if was_auto:
+            state["arm_auto"] = False
+            state["arm_auto_token"] += 1
+        state["arm_dir"] = [dir_b, dir_s, dir_e]
+        state["last_arm_cmd"] = time.time()
+
+    _apply_arm_dirs(dir_b, dir_s, dir_e)
+    if was_auto:
+        _send_ui_safe("arm_auto_state", {"active": False})
+
+
+def on_rover_auto(sid, data):
+    enabled = bool((data or {}).get("enabled", False))
+    with lock:
+        state["rover_auto"] = enabled
+        state["rover_auto_token"] += 1
+        token = state["rover_auto_token"]
+        if not enabled:
+            stop_motors()
+    if not enabled:
+        _send_ui_safe("rover_auto_state", {"active": False})
+        log("Rover Auto Patrol: OFF")
+        return
+
+    log("Rover Auto Patrol: ON")
+
+    def apply_step(step):
+        state["linear"] = step["linear"]
+        state["angular"] = step["angular"]
+        apply_drive()
+        return {
+            "active": True,
+            "phase": step["label"],
+            "dir": step["dir"],
+            "linear": step["linear"],
+            "angular": step["angular"],
+        }
+
+    def refresh_ts():
+        state["last_cmd"] = time.time()
+
+    threading.Thread(
+        target=_run_auto_sequence,
+        args=("rover_auto", "rover_auto_token", token, ROVER_AUTO_STEPS, apply_step, refresh_ts, "rover_auto_state"),
+        daemon=True,
+    ).start()
+
+
+def on_arm_auto(sid, data):
+    enabled = bool((data or {}).get("enabled", False))
+    with lock:
+        state["arm_auto"] = enabled
+        state["arm_auto_token"] += 1
+        token = state["arm_auto_token"]
+        if not enabled:
+            stop_arm()
+    if not enabled:
+        _send_ui_safe("arm_auto_state", {"active": False})
+        log("Robotic Arm Auto Sweep: OFF")
+        return
+
+    log("Robotic Arm Auto Sweep: ON")
+
+    def apply_step(step):
+        dir_b = _dir_from_val(step["base"])
+        dir_s = _dir_from_val(step["shoulder"])
+        dir_e = _dir_from_val(step["endEffector"])
+        state["arm_dir"] = [dir_b, dir_s, dir_e]
+        _apply_arm_dirs(dir_b, dir_s, dir_e)
+        return {
+            "active": True,
+            "phase": step["label"],
+            "base": step["base"],
+            "shoulder": step["shoulder"],
+            "endEffector": step["endEffector"],
+        }
+
+    def refresh_ts():
+        state["last_arm_cmd"] = time.time()
+
+    threading.Thread(
+        target=_run_auto_sequence,
+        args=("arm_auto", "arm_auto_token", token, ARM_AUTO_STEPS, apply_step, refresh_ts, "arm_auto_state"),
+        daemon=True,
+    ).start()
 
 
 # ---------------- Leaf inference ----------------
@@ -240,6 +398,7 @@ def on_vision_mode(sid, data):
 
 
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
+                 ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
                  ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 

@@ -55,17 +55,19 @@
           </div>
         </div>
 
-        <!-- Segmented Toggle: Either Joystick OR WASD Buttons -->
+        <!-- Segmented Toggle: Joystick, WASD Buttons, or Auto Patrol -->
         <div class="control-mode-tabs">
-          <button class="mode-tab active" id="tabJoy" data-mode="joystick">🕹️ Proportional Joystick</button>
-          <button class="mode-tab" id="tabDpad" data-mode="dpad">⌨️ Directional Buttons (WASD)</button>
+          <button class="mode-tab active" id="tabJoy" data-mode="joystick">🕹️ Joystick</button>
+          <button class="mode-tab" id="tabDpad" data-mode="dpad">⌨️ WASD</button>
+          <button class="mode-tab" id="tabAuto" data-mode="auto">🤖 Auto</button>
         </div>
 
         <div class="locomotion-control-stage">
-          <!-- Mode A: Clean Proportional Joystick with Minimalist IMU North Compass -->
+          <!-- Mode A: 4-Way Cardinal Joystick with Minimalist IMU North Compass -->
           <div class="sub-box active-control" id="joyContainer">
             <div class="joy-layout">
               <div class="joy-base" id="joyBase">
+                <div class="joy-crosshair" aria-hidden="true"></div>
                 <div class="joy-compass-ring" id="joyCompassRing" title="IMU North Compass">
                   <span class="joy-compass-n">N</span>
                   <span class="joy-compass-tick e"></span>
@@ -93,6 +95,17 @@
               </div>
             </div>
           </div>
+
+          <!-- Mode C: Autonomous Patrol -->
+          <div class="sub-box" id="autoContainer">
+            <div class="auto-panel-layout">
+              <div class="auto-status-row">
+                <span class="auto-badge" id="roverAutoBadge">AUTO: OFF</span>
+                <span class="auto-phase-txt" id="roverAutoPhase">Ready for autonomous patrol</span>
+              </div>
+              <button class="btn-auto-toggle" id="roverAutoBtn">🤖 Start Auto Patrol</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -100,6 +113,10 @@
       <section class="brick-card" id="panelArm" data-panel="arm">
         <div class="brick-header">
           <span class="brick-title">Robotic Arm</span>
+          <div class="arm-header-actions">
+            <span class="brick-status"><span class="dot" id="armDot"></span><span id="armStateTxt">Manual</span></span>
+            <button class="btn-secondary btn-arm-auto" id="armAutoBtn" title="Toggle autonomous robotic arm scan sweep">🤖 Auto</button>
+          </div>
         </div>
 
         <div class="viewport-box vp-arm">
