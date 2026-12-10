@@ -1766,7 +1766,7 @@
   const $ = id => document.getElementById(id);
   const modal = $('navModal');
   const nav = {
-    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0, imu_ok: false, mag_ok: false, i2c_errors: 0, mag_mode: false },
+    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0, mpu_ok: false, mag_addr: 'none', recoveries: 0, mag_radius: 0, calibrating: false },
     gps: { lat: 0, lon: 0, sats: 0, fix: false, chars: 0, online: false, ts: 0 },
   };
   let compassUnwrapped = null;
@@ -1884,24 +1884,29 @@
     const healthEl = $('navImuHealth');
     if (healthEl) {
       if (!isConnected && isSimMode) {
-        healthEl.textContent = 'SIM MODE';
+        healthEl.textContent = 'SIM · 0x0D';
         healthEl.className = 'nav-fix ok';
       } else if (!isConnected) {
         healthEl.textContent = 'OFFLINE';
         healthEl.className = 'nav-fix bad';
       } else {
-        healthEl.textContent = nav.imu.imu_ok
-          ? `OK (Err: ${nav.imu.i2c_errors})`
-          : `I2C FAIL (Err: ${nav.imu.i2c_errors})`;
-        healthEl.className = 'nav-fix ' + (nav.imu.imu_ok ? 'ok' : 'bad');
+        const magTag = nav.imu.mag_addr && nav.imu.mag_addr !== 'none' ? nav.imu.mag_addr : 'no mag';
+        healthEl.textContent = nav.imu.mpu_ok
+          ? `OK · ${magTag} (rec: ${nav.imu.recoveries})`
+          : `MPU FAIL (rec: ${nav.imu.recoveries})`;
+        healthEl.className = 'nav-fix ' + (nav.imu.mpu_ok ? 'ok' : 'bad');
       }
     }
-    const modeEl = $('navImuMode');
-    const modeBtn = $('navImuModeBtn');
-    if (modeEl) modeEl.textContent = nav.imu.mag_mode ? '9-DOF (Mag)' : '6-DOF (Gyro+Acc)';
-    if (modeBtn) {
-      modeBtn.textContent = nav.imu.mag_mode ? 'Use 6-DOF' : 'Use 9-DOF';
-      modeBtn.disabled = isConnected && !nav.imu.mag_ok && !nav.imu.mag_mode;
+    const radEl = $('navMagRadius');
+    const calMagBtn = $('navCalMagBtn');
+    if (radEl) {
+      radEl.textContent = nav.imu.calibrating
+        ? `${Math.round(nav.imu.mag_radius)} (calibrating…)`
+        : (nav.imu.mag_radius > 0 ? `${Math.round(nav.imu.mag_radius)}` : 'uncalibrated');
+    }
+    if (calMagBtn) {
+      calMagBtn.disabled = !!nav.imu.calibrating;
+      calMagBtn.textContent = nav.imu.calibrating ? 'Calibrating…' : 'Cal Mag (15s)';
     }
     drawCompass(); drawHorizon();
 
@@ -1932,13 +1937,22 @@
       roll: +m.roll || 0,
       pitch: +m.pitch || 0,
       online: !!m.online,
-      imu_ok: !!m.imu_ok,
-      mag_ok: !!m.mag_ok,
-      i2c_errors: m.i2c_errors | 0,
-      mag_mode: !!m.mag_mode,
+      mpu_ok: !!m.mpu_ok,
+      mag_addr: m.mag_addr || 'none',
+      recoveries: m.recoveries | 0,
+      mag_radius: +m.mag_radius || 0,
+      calibrating: !!m.calibrating,
       ts: m.online ? Date.now() : 0,
     };
     render();
+  });
+
+  socket.on('mag_cal_done', res => {
+    if (!res) return;
+    const hintEl = $('navHint');
+    if (hintEl) {
+      hintEl.textContent = `Mag Cal done! radius=${res.radius}, off=[${(res.off || []).join(', ')}], scale=[${(res.scale || []).join(', ')}]`;
+    }
   });
 
   $('navCalGyroBtn').addEventListener('click', () => {
@@ -1947,14 +1961,13 @@
     else logSerial('Sim Mode: Gyro zeroed');
   });
 
-  $('navImuModeBtn').addEventListener('click', () => {
+  $('navCalMagBtn').addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    const nextMag = !nav.imu.mag_mode;
     if (isConnected) {
-      socket.emit('set_imu_mode', { use_mag: nextMag });
+      socket.emit('start_mag_cal', { duration_ms: 15000 });
+      $('navHint').textContent = 'Rotate rover slowly in all directions for 15 s…';
     } else {
-      nav.imu.mag_mode = nextMag;
-      render();
+      logSerial('Sim Mode: Mag calibration requires live hardware');
     }
   });
   socket.on('telemetry', t => {
@@ -1974,8 +1987,8 @@
     const t = Date.now();
     simHdg = norm360(simHdg + roverState.vx * 4);                    // turning right increases heading
     nav.imu = { yaw: HEADING_SIGN * (simHdg - HEADING_OFFSET), roll: Math.sin(t / 900) * 3,
-                pitch: Math.sin(t / 1300) * 2, online: true, imu_ok: true, mag_ok: true, i2c_errors: 0,
-                mag_mode: nav.imu.mag_mode, ts: t };
+                pitch: Math.sin(t / 1300) * 2, online: true, mpu_ok: true, mag_addr: '0x0D', recoveries: 0,
+                mag_radius: 420, calibrating: false, ts: t };
     if (++simN % 10 === 0) {
       nav.gps = { lat: roverState.lat, lon: roverState.lon, sats: 9, fix: true, chars: simN * 8, online: true, ts: t };
       $('satTxt').textContent = 9;

@@ -3,9 +3,8 @@
 #include <Servo.h>
 #include "Arduino_LED_Matrix.h"
 #include "Animation.h"
-#include <Wire.h>
-#include <MadgwickAHRS.h>
-#include <TinyGPSPlus.h>
+#include "imu_sensor.h"
+#include "gps_sensor.h"
 
 Arduino_LED_Matrix matrix;
 
@@ -95,273 +94,74 @@ void bridge_arm(int base, int shoulder, int elbow);
 void bridge_pump(int on);
 int  clampDirection(int direction);
 void recalibrate_imu_gyro();
-void set_imu_mode(int useMag);
+float get_yaw();
+float reset_ref();
+String get_status();
+void start_mag_cal(int durationMs);
 
 // ============================================================
-// IMU (HW-290: accel/gyro @0x68 + magnetometer @0x2C) + Madgwick
-// Sends yaw/roll/pitch to main.py with Bridge.notify("att", ...)
+// SENSORS (IMU & GPS modules in imu_sensor.* and gps_sensor.*)
 // ============================================================
 
-#define MPU 0x68
-#define MAG 0x2C
-const float MAG_SCALE = 3750.0;        // LSB/G at +-8 G
-const uint32_t IMU_LOOP_MS = 20;       // 50 Hz fusion
-const float RAD2DEG = 57.29578f;
-
-// 0 = skip blocking 15 s 3D mag dance at boot (recommended for assembled rover)
-// 1 = run 15 s boot mag calibration (only when board is separated & rotated in 3D)
-#define IMU_CALIBRATE_MAG 0
-const float MAG_OFFSET_SAVED[3] = {0, 0, 0};
-const float MAG_SCALE_SAVED[3]  = {1, 1, 1};
-
-Madgwick filter;
-
-float gbias[3] = {0, 0, 0};
-float mmin[3] = {1e9, 1e9, 1e9}, mmax[3] = {-1e9, -1e9, -1e9};
-float moff[3] = {0, 0, 0}, msc[3] = {1, 1, 1};
-float mraw[3] = {0, 0, 0};
-
-bool imuHealthy = false;
-bool magHealthy = false;
-bool useMagMode = false;               // 6-DOF (gyro+accel) default avoids motor/chassis mag distortion
-uint8_t consecutiveI2cErrors = 0;
-uint32_t i2cErrorCount = 0;
-uint32_t lastImuRecoveryMs = 0;
-uint32_t lastImuDiagMs = 0;
-
-bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  Wire.write(val);
-  return Wire.endTransmission() == 0;
-}
-
-bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(addr, n) != n) return false;
-  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
-  return true;
-}
-
-int16_t s16be(uint8_t h, uint8_t l) { return (int16_t)((h << 8) | l); }
-int16_t s16le(uint8_t l, uint8_t h) { return (int16_t)((h << 8) | l); }
-
-float wrap360(float a) { while (a < 0) a += 360; while (a >= 360) a -= 360; return a; }
-
-bool readIMU(float a[3], float g[3]) {
-  uint8_t b[14];
-  if (!readRegs(MPU, 0x3B, b, 14)) return false;
-  for (int i = 0; i < 3; i++) {
-    a[i] = s16be(b[2 * i], b[2 * i + 1]) / 16384.0f;    // g (+-2g)
-    g[i] = s16be(b[8 + 2 * i], b[9 + 2 * i]) / 131.0f;  // deg/s (+-250 dps)
-  }
-  return true;
-}
-
-bool readMag() {                        // updates mraw only when new data is ready
-  uint8_t st, m[6];
-  if (!readRegs(MAG, 0x09, &st, 1) || !(st & 0x01)) return false;
-  if (!readRegs(MAG, 0x01, m, 6)) return false;
-  for (int i = 0; i < 3; i++) mraw[i] = s16le(m[2 * i], m[2 * i + 1]) / MAG_SCALE;
-  return true;
-}
-
-void calibratedMag(float &cx, float &cy, float &cz) {
-  cx = (mraw[0] - moff[0]) * msc[0];
-  cy = (mraw[1] - moff[1]) * msc[1];
-  cz = (mraw[2] - moff[2]) * msc[2];
-}
-
-bool imuInitSensors() {
-  Wire.begin();
-  Wire.setClock(100000);               // 100 kHz standard mode for EMI immunity on assembled chassis
-  delay(20);
-
-  if (!writeReg(MPU, 0x6B, 0x00)) { imuHealthy = false; return false; } // wake
-  delay(10);
-  bool ok = writeReg(MPU, 0x1A, 0x03)  // ~44 Hz DLPF rejects stepper/track vibration
-         && writeReg(MPU, 0x1B, 0x00)  // gyro +-250 deg/s
-         && writeReg(MPU, 0x1C, 0x00)  // accel +-2 g
-         && writeReg(MPU, 0x6A, 0x00)  // master mode off
-         && writeReg(MPU, 0x37, 0x02); // bypass so mag is visible
-  imuHealthy = ok;
-  if (!ok) return false;
-
-  delay(10);
-  magHealthy = writeReg(MAG, 0x0B, 0x08) && writeReg(MAG, 0x0A, 0xCF);
-  return true;
-}
-
-void calibrateGyroBias() {
-  float a[3], g[3], sum[3] = {0, 0, 0};
-  int valid = 0;
-  for (int i = 0; i < 50; i++) {
-    if (readIMU(a, g)) {
-      for (int k = 0; k < 3; k++) sum[k] += g[k];
-      valid++;
-    }
-    delay(15);
-  }
-  if (valid > 0) {
-    for (int k = 0; k < 3; k++) gbias[k] = sum[k] / valid;
-  }
-}
-
-void warmUpFilter() {
-  float a[3], g[3];
-  filter.begin(1000.0f / IMU_LOOP_MS);
-  if (readIMU(a, g)) {
-    for (int i = 0; i < 200; i++) {
-      filter.updateIMU(0, 0, 0, a[0], a[1], a[2]);
-    }
-  }
-}
-
-void imuBegin() {
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (imuInitSensors()) break;
-    i2cErrorCount++;
-    delay(50);
-  }
-
-  if (imuHealthy) {
-    Monitor.println("IMU: calibrating gyro bias (keep still ~0.8 s)...");
-    calibrateGyroBias();
-  } else {
-    Monitor.println("IMU: MPU6050 not detected at boot; will auto-retry in loop.");
-  }
-
-  for (int k = 0; k < 3; k++) { moff[k] = MAG_OFFSET_SAVED[k]; msc[k] = MAG_SCALE_SAVED[k]; }
-
-#if IMU_CALIBRATE_MAG
-  if (magHealthy) {
-    Monitor.println("ROTATE the board in ALL directions for 15 s (mag calibration)...");
-    uint32_t t0 = millis();
-    while (millis() - t0 < 15000) {
-      if (readMag()) {
-        for (int k = 0; k < 3; k++) {
-          if (mraw[k] < mmin[k]) mmin[k] = mraw[k];
-          if (mraw[k] > mmax[k]) mmax[k] = mraw[k];
-        }
-      }
-      delay(10);
-    }
-    float r[3], avg = 0;
-    for (int k = 0; k < 3; k++) {
-      moff[k] = (mmax[k] + mmin[k]) / 2;
-      r[k] = (mmax[k] - mmin[k]) / 2;
-      avg += r[k] / 3;
-    }
-    for (int k = 0; k < 3; k++) msc[k] = (r[k] > 0.01) ? avg / r[k] : 1.0;
-  }
-#endif
-
-  warmUpFilter();
-  Monitor.println("IMU task ready (50 Hz non-blocking).");
+static void monitorLog(const char* msg) {
+  Monitor.println(msg);
 }
 
 void recalibrate_imu_gyro() {
-  if (!imuHealthy) {
-    if (!imuInitSensors()) return;
-  }
-  calibrateGyroBias();
-  warmUpFilter();
+  imuRecalibrateGyro();
 }
 
-void set_imu_mode(int useMag) {
-  useMagMode = (useMag != 0) && magHealthy;
+float get_yaw() {
+  return imuGetYaw();
 }
 
-// Called every pass of loop(). NON-blocking so stepper pulsing and IMU timing stay crisp.
-void imuTask() {
-  static uint32_t next = 0;
-  static uint32_t n = 0;
-  uint32_t nowMs = millis();
-
-  if (nowMs - lastImuDiagMs >= 1000) {
-    lastImuDiagMs = nowMs;
-    Bridge.notify("imu_diag", imuHealthy ? 1 : 0, magHealthy ? 1 : 0, (long)i2cErrorCount, useMagMode ? 1 : 0);
-  }
-
-  if ((int32_t)(nowMs - next) < 0) return;                          // not due yet
-  next = ((int32_t)(nowMs - next) > (int32_t)(2 * IMU_LOOP_MS))
-           ? nowMs + IMU_LOOP_MS                                    // fell behind: resync
-           : next + IMU_LOOP_MS;
-
-  if (!imuHealthy) {
-    if (nowMs - lastImuRecoveryMs >= 1000) {
-      lastImuRecoveryMs = nowMs;
-      if (imuInitSensors()) {
-        calibrateGyroBias();
-        warmUpFilter();
-        consecutiveI2cErrors = 0;
-      }
-    }
-    return;
-  }
-
-  float a[3], g[3];
-  if (!readIMU(a, g)) {
-    i2cErrorCount++;
-    if (++consecutiveI2cErrors >= 10 && (nowMs - lastImuRecoveryMs >= 500)) {
-      lastImuRecoveryMs = nowMs;
-      consecutiveI2cErrors = 0;
-      Wire.end();
-      if (imuInitSensors()) {
-        warmUpFilter();
-      }
-    }
-    return;
-  }
-  consecutiveI2cErrors = 0;
-
-  if (useMagMode && magHealthy && readMag()) {
-    float cx, cy, cz;
-    calibratedMag(cx, cy, cz);
-    filter.update(g[0] - gbias[0], g[1] - gbias[1], g[2] - gbias[2],
-                  a[0], a[1], a[2], cx, cy, cz);
-  } else {
-    filter.updateIMU(g[0] - gbias[0], g[1] - gbias[1], g[2] - gbias[2],
-                     a[0], a[1], a[2]);
-  }
-
-  if (++n % 3 == 0) {                                               // ~16.7 Hz to Python
-    float yaw   = wrap360(filter.getYawRadians() * RAD2DEG);
-    float roll  = filter.getRollRadians() * RAD2DEG;
-    float pitch = filter.getPitchRadians() * RAD2DEG;
-    Bridge.notify("att", yaw, roll, pitch);
-  }
+float reset_ref() {
+  return imuResetRef();
 }
 
-// ============================================================
-// GPS (NEO-6M on Serial1: D0 = RX, D1 = TX)
-// Sends Bridge.notify("gps_update", lat, lng, sats, valid, chars) at 1 Hz
-// ============================================================
-
-TinyGPSPlus gps;
-unsigned long lastGpsSend = 0;
-
-void gpsBegin() {
-  Serial1.begin(9600);
+String get_status() {
+  char buf[128];
+  imuGetStatus(buf, sizeof(buf));
+  return String(buf);
 }
 
-void gpsTask() {
-  while (Serial1.available()) {
-    gps.encode(Serial1.read());
+void start_mag_cal(int durationMs) {
+  uint32_t ms = (durationMs > 0) ? static_cast<uint32_t>(durationMs) : 15000UL;
+  imuStartMagCal(ms);
+}
+
+static void sensorsTask() {
+  GpsReading gpsOut;
+  if (gpsTask(&gpsOut)) {
+    Bridge.notify("gps_update", gpsOut.lat, gpsOut.lng, gpsOut.sats, gpsOut.valid, gpsOut.chars);
   }
 
-  if (millis() - lastGpsSend >= 1000) {
-    lastGpsSend = millis();
-
-    int valid = gps.location.isValid() ? 1 : 0;
-    double lat = valid ? gps.location.lat() : 0.0;
-    double lng = valid ? gps.location.lng() : 0.0;
-    int sats = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
-    long chars = (long)gps.charsProcessed();
-
-    Bridge.notify("gps_update", lat, lng, sats, valid, chars);
+  ImuAttitude att;
+  ImuDiag diag;
+  bool attReady = false;
+  bool diagReady = false;
+  bool calDone = false;
+  imuTask(&att, &attReady, &diag, &diagReady, &calDone);
+  if (diagReady) {
+    Bridge.notify("imu_diag",
+                  diag.mpuOK ? 1 : 0,
+                  static_cast<int>(diag.magAddr),
+                  static_cast<long>(diag.recoveries),
+                  diag.magRadius,
+                  diag.calibrating ? 1 : 0);
+  }
+  if (calDone) {
+    float off[3], scl[3], rad = 0.0f;
+    imuGetMagCal(off, scl, &rad);
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+             "MAG CAL DONE: off={%.1f, %.1f, %.1f} scale={%.3f, %.3f, %.3f} radius=%.0f",
+             off[0], off[1], off[2], scl[0], scl[1], scl[2], rad);
+    Monitor.println(msg);
+    Bridge.notify("mag_cal_done", off[0], off[1], off[2], scl[0], scl[1], scl[2], rad);
+  }
+  if (attReady) {
+    Bridge.notify("att", att.yaw, att.roll, att.pitch);
   }
 }
 
@@ -416,19 +216,20 @@ void setup() {
   Bridge.provide("get_servo_angle", get_servo_angle);
   Bridge.provide("set_arm_step_delay", set_arm_step_delay);
   Bridge.provide("get_arm_step_delay", get_arm_step_delay);
+  Bridge.provide("get_yaw", get_yaw);
+  Bridge.provide("get_status", get_status);
+  Bridge.provide("reset_ref", reset_ref);
+  Bridge.provide("start_mag_cal", start_mag_cal);
   Bridge.provide("recalibrate_imu_gyro", recalibrate_imu_gyro);
-  Bridge.provide("set_imu_mode", set_imu_mode);
 
   // Compatibility wrappers
   Bridge.provide("drive", bridge_drive);   // no-op: rover is not on this board
   Bridge.provide("arm", bridge_arm);
   Bridge.provide("pump", bridge_pump);
 
-  // Sensors last: IMU gyro-bias / mag-calibration / warm-up takes several
-  // seconds (about 20 s with IMU_CALIBRATE_MAG = 1) during which no arm
-  // command is served.
+  // Sensors last: ~2 s gyro bias init (non-blocking loop starts immediately after)
   gpsBegin();
-  imuBegin();
+  imuBegin(monitorLog);
 }
 
 // ============================================================
@@ -488,8 +289,7 @@ void matrixTask() {
 
 void loop() {
   // Sensors first: GPS bytes must be drained often, and IMU runs non-blocking at 50 Hz.
-  gpsTask();
-  imuTask();
+  sensorsTask();
   matrixTask();
   armTask();
 }

@@ -17,11 +17,10 @@ services:
     volumes:
       - ${HOME}/spartan/shared/ros2:/root/shared/ros2
       - /dev:/dev
-      # Optional: live-edit the ROS packages from the host (then run build_ros2_ws).
-      # Adjust the host path to wherever the repo is on the UNO Q.
-      # - ${HOME}/Spartan/python/src/spartan:/root/ros2_ws/src/spartan
 
     command:
-      - tail
-      - -f
-      - /dev/null
+      - bash
+      - -lc
+      - |
+        until ls /dev/video* >/dev/null 2>&1; do sleep 1; done
+        exec ros2 launch spartan_depth_cam stereo.launch.py

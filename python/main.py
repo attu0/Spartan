@@ -157,7 +157,14 @@ IMU_STALE_S = 2.0         # IMU is ~16 Hz, so 2 s of silence means it is gone
 IMU_MIN_PUSH_S = 0.045    # push immediately on arrival (capped at ~22 Hz)
 GPS_STALE_S = 3.0         # GPS is 1 Hz
 imu = {"yaw": 0.0, "roll": 0.0, "pitch": 0.0, "ts": 0.0, "last_push": 0.0}
-imu_diag = {"imu_ok": False, "mag_ok": False, "i2c_errors": 0, "mag_mode": False, "ts": 0.0}
+imu_diag = {
+    "mpu_ok": False,
+    "mag_addr": "none",
+    "recoveries": 0,
+    "mag_radius": 0.0,
+    "calibrating": False,
+    "ts": 0.0,
+}
 gps = {"lat": 0.0, "lon": 0.0, "sats": 0, "valid": False, "chars": 0, "ts": 0.0}
 sensor_lock = threading.Lock()
 
@@ -877,13 +884,18 @@ def on_buzzer_beep(sid, data):
 
 def on_recalibrate_imu(sid, data):
     mcu("recalibrate_imu_gyro")
-    log("IMU: recalibrating gyro bias (keep rover still ~1 s)")
+    log("IMU: recalibrating gyro bias (keep rover still ~2 s)")
 
 
-def on_set_imu_mode(sid, data):
-    use_mag = 1 if bool((data or {}).get("use_mag", False)) else 0
-    mcu("set_imu_mode", use_mag)
-    log(f"IMU fusion mode -> {'9-DOF (Mag)' if use_mag else '6-DOF (Gyro+Accel)'}")
+def on_start_mag_cal(sid, data):
+    ms = _clamp_num((data or {}).get("duration_ms"), 3000, 30000, 15000, as_int=True)
+    mcu("start_mag_cal", ms)
+    log(f"IMU: magnetometer 3D calibration started ({ms // 1000} s) — rotate rover slowly")
+
+
+def on_reset_imu_ref(sid, data):
+    mcu("reset_ref")
+    log("IMU: reference heading zeroed")
 
 
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
@@ -892,7 +904,8 @@ for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_di
                  ("update_config", on_update_config), ("save_config", on_save_config),
                  ("timed_drive", on_timed_drive), ("relay_pulse", on_relay_pulse),
                  ("buzzer_beep", on_buzzer_beep),
-                 ("recalibrate_imu", on_recalibrate_imu), ("set_imu_mode", on_set_imu_mode),
+                 ("recalibrate_imu", on_recalibrate_imu), ("start_mag_cal", on_start_mag_cal),
+                 ("reset_imu_ref", on_reset_imu_ref),
                  ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 
@@ -1060,16 +1073,30 @@ def on_att(yaw, roll, pitch):
         _send_ui_safe("imu", read_imu())
 
 
-def on_imu_diag(imu_ok, mag_ok, i2c_errors, mag_mode):
-    """sketch: Bridge.notify("imu_diag", imuHealthy, magHealthy, i2cErrCount, useMagMode)  (1 Hz)"""
+def on_imu_diag(mpu_ok, mag_addr, recoveries, mag_radius, calibrating):
+    """sketch: Bridge.notify("imu_diag", mpuOK, magAddr, recoveries, magRadius, calibrating)  (1 Hz)"""
+    addr_int = int(mag_addr)
+    addr_str = f"0x{addr_int:02X}" if addr_int > 0 else "none"
     with sensor_lock:
         imu_diag.update(
-            imu_ok=bool(int(imu_ok)),
-            mag_ok=bool(int(mag_ok)),
-            i2c_errors=int(i2c_errors),
-            mag_mode=bool(int(mag_mode)),
+            mpu_ok=bool(int(mpu_ok)),
+            mag_addr=addr_str,
+            recoveries=int(recoveries),
+            mag_radius=round(float(mag_radius), 1),
+            calibrating=bool(int(calibrating)),
             ts=time.time(),
         )
+
+
+def on_mag_cal_done(ox, oy, oz, sx, sy, sz, radius):
+    """sketch: Bridge.notify("mag_cal_done", off0, off1, off2, scale0, scale1, scale2, radius)"""
+    payload = {
+        "off": [round(float(ox), 2), round(float(oy), 2), round(float(oz), 2)],
+        "scale": [round(float(sx), 3), round(float(sy), 3), round(float(sz), 3)],
+        "radius": round(float(radius), 1),
+    }
+    _send_ui_safe("mag_cal_done", payload)
+    log(f"IMU Mag Cal complete: radius={payload['radius']}, off={payload['off']}")
 
 
 def on_gps_update(lat, lng, sats, valid, chars):
@@ -1083,6 +1110,7 @@ if Bridge is not None:
     try:
         Bridge.provide("att", on_att)
         Bridge.provide("imu_diag", on_imu_diag)
+        Bridge.provide("mag_cal_done", on_mag_cal_done)
         Bridge.provide("gps_update", on_gps_update)
     except Exception as e:
         print(f"Bridge.provide failed: {e}", flush=True)
@@ -1106,10 +1134,11 @@ def read_imu():
         "yaw": round(i["yaw"], 1),
         "roll": round(i["roll"], 1),
         "pitch": round(i["pitch"], 1),
-        "imu_ok": d["imu_ok"],
-        "mag_ok": d["mag_ok"],
-        "i2c_errors": d["i2c_errors"],
-        "mag_mode": d["mag_mode"],
+        "mpu_ok": d["mpu_ok"],
+        "mag_addr": d["mag_addr"],
+        "recoveries": d["recoveries"],
+        "mag_radius": d["mag_radius"],
+        "calibrating": d["calibrating"],
     }
 
 
