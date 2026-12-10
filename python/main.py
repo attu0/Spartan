@@ -5,7 +5,9 @@ import datetime
 import json
 import math
 import os
+import re
 import socket
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import psutil
@@ -55,12 +57,50 @@ except Exception:
 web_ui = WebUI()
 db = TimeSeriesStore()
 
+# --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---
 WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
 MEGA_PORT = os.environ.get("MEGA_PORT", "")          # e.g. /dev/ttyACM0 ; empty = auto-detect
 MEGA_BAUD = int(os.environ.get("MEGA_BAUD", "115200"))
-ROVER_MAX_PWM = int(os.environ.get("ROVER_MAX_PWM", "100"))   # joystick full-scale -> PWM (0..255)
+FWD_PWM = 100
+REV_PWM = 100
+LEFT_PWM = 70
+RIGHT_PWM = 70
+ARM_DEADBAND = 0.15
+ARM_STEP_DELAY_US = 1500
+PATROL_SPEED = 0.60
+PATROL_FWD_S = 2.5
+PATROL_TURN_S = 1.2
+PATROL_PAUSE_S = 0.6
+ARM_SWEEP_S = 1.4
+ARM_DIP_S = 1.2
+ARM_HOLD_S = 0.6
+# --- END CONTROL PANEL DEFAULTS ---
 FEED_PORT = int(os.environ.get("FEED_PORT", "8081"))
 DETECT_PORT = int(os.environ.get("DETECT_PORT", "8082"))
+
+DEFAULT_CONFIG = {
+    "fwdPwm": FWD_PWM,
+    "revPwm": REV_PWM,
+    "leftPwm": LEFT_PWM,
+    "rightPwm": RIGHT_PWM,
+    "joyDeadzone": 0.15,
+    "armDeadband": ARM_DEADBAND,
+    "armStepDelayUs": ARM_STEP_DELAY_US,
+    "watchdogS": WATCHDOG_S,
+    "patrolSpeed": PATROL_SPEED,
+    "patrolFwdS": PATROL_FWD_S,
+    "patrolTurnS": PATROL_TURN_S,
+    "patrolPauseS": PATROL_PAUSE_S,
+    "armSweepS": ARM_SWEEP_S,
+    "armDipS": ARM_DIP_S,
+    "armHoldS": ARM_HOLD_S,
+    "relayPulseMs": 1000,
+    "buzzerBeepMs": 300,
+    "toastDurationMs": 3200,
+    "theme": "light",
+    "simDefault": False,
+}
+config = dict(DEFAULT_CONFIG)
 
 state = {
     "linear": 0.0,        # -1..1, + forward
@@ -72,35 +112,52 @@ state = {
     "arm_auto": False,
     "rover_auto_token": 0,
     "arm_auto_token": 0,
+    "timed_drive_active": False,
+    "timed_drive_token": 0,
+    "timed_left": 0.0,
+    "timed_right": 0.0,
     "relay": False,
     "buzzer": False,
 }
 lock = threading.Lock()
 
-ROVER_AUTO_STEPS = [
-    {"dir": "FORWARD",  "linear": 0.6,  "angular": 0.0,  "duration": 2.5, "label": "Patrol: Forward"},
-    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
-    {"dir": "RIGHT",    "linear": 0.0,  "angular": -0.6, "duration": 1.2, "label": "Patrol: Turn Right"},
-    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
-    {"dir": "FORWARD",  "linear": 0.6,  "angular": 0.0,  "duration": 2.5, "label": "Patrol: Forward"},
-    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
-    {"dir": "LEFT",     "linear": 0.0,  "angular": 0.6,  "duration": 1.2, "label": "Patrol: Turn Left"},
-    {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": 0.6, "label": "Patrol: Pause"},
-]
 
-ARM_AUTO_STEPS = [
-    {"base": 0.6,  "shoulder": 0.4,  "endEffector": 0.5,  "duration": 1.4, "label": "Sweep Right"},
-    {"base": 0.0,  "shoulder": -0.5, "endEffector": -0.6, "duration": 1.2, "label": "Dip & Scan"},
-    {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": 0.6, "label": "Hold Frame"},
-    {"base": -0.6, "shoulder": 0.5,  "endEffector": 0.6,  "duration": 1.4, "label": "Sweep Left"},
-    {"base": 0.0,  "shoulder": -0.4, "endEffector": -0.5, "duration": 1.2, "label": "Dip & Scan"},
-    {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": 0.6, "label": "Hold Frame"},
-]
+def _build_rover_auto_steps():
+    spd = config["patrolSpeed"]
+    fwd = config["patrolFwdS"]
+    turn = config["patrolTurnS"]
+    pause = config["patrolPauseS"]
+    return [
+        {"dir": "FORWARD",  "linear": spd,  "angular": 0.0,  "duration": fwd,   "label": "Patrol: Forward"},
+        {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": pause, "label": "Patrol: Pause"},
+        {"dir": "RIGHT",    "linear": 0.0,  "angular": -spd, "duration": turn,  "label": "Patrol: Turn Right"},
+        {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": pause, "label": "Patrol: Pause"},
+        {"dir": "FORWARD",  "linear": spd,  "angular": 0.0,  "duration": fwd,   "label": "Patrol: Forward"},
+        {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": pause, "label": "Patrol: Pause"},
+        {"dir": "LEFT",     "linear": 0.0,  "angular": spd,  "duration": turn,  "label": "Patrol: Turn Left"},
+        {"dir": "STOP",     "linear": 0.0,  "angular": 0.0,  "duration": pause, "label": "Patrol: Pause"},
+    ]
+
+
+def _build_arm_auto_steps():
+    sweep = config["armSweepS"]
+    dip = config["armDipS"]
+    hold = config["armHoldS"]
+    return [
+        {"base": 0.6,  "shoulder": 0.4,  "endEffector": 0.5,  "duration": sweep, "label": "Sweep Right"},
+        {"base": 0.0,  "shoulder": -0.5, "endEffector": -0.6, "duration": dip,   "label": "Dip & Scan"},
+        {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": hold,  "label": "Hold Frame"},
+        {"base": -0.6, "shoulder": 0.5,  "endEffector": 0.6,  "duration": sweep, "label": "Sweep Left"},
+        {"base": 0.0,  "shoulder": -0.4, "endEffector": -0.5, "duration": dip,   "label": "Dip & Scan"},
+        {"base": 0.0,  "shoulder": 0.0,  "endEffector": 0.0,  "duration": hold,  "label": "Hold Frame"},
+    ]
 
 # Latest sensor data pushed up from the MCU sketch (Bridge.notify -> Bridge.provide below)
 IMU_STALE_S = 2.0         # IMU is ~16 Hz, so 2 s of silence means it is gone
+IMU_MIN_PUSH_S = 0.045    # push immediately on arrival (capped at ~22 Hz)
 GPS_STALE_S = 3.0         # GPS is 1 Hz
-imu = {"yaw": 0.0, "roll": 0.0, "pitch": 0.0, "ts": 0.0}
+imu = {"yaw": 0.0, "roll": 0.0, "pitch": 0.0, "ts": 0.0, "last_push": 0.0}
+imu_diag = {"imu_ok": False, "mag_ok": False, "i2c_errors": 0, "mag_mode": False, "ts": 0.0}
 gps = {"lat": 0.0, "lon": 0.0, "sats": 0, "valid": False, "chars": 0, "ts": 0.0}
 sensor_lock = threading.Lock()
 
@@ -132,10 +189,14 @@ def _dir_from_val(val, deadband=0.15):
     return 0
 
 
-def wheel_speeds(linear, angular):
-    """Differential drive mix -> (left, right) in -1..1."""
-    left = max(-1.0, min(1.0, linear - angular * 0.7))
-    right = max(-1.0, min(1.0, linear + angular * 0.7))
+def wheel_pwms(linear, angular):
+    """Differential drive mix -> (left_pwm, right_pwm) in -255..255 using per-direction PWM."""
+    lin = max(-1.0, min(1.0, float(linear)))
+    ang = max(-1.0, min(1.0, float(angular)))
+    lin_pwm = lin * (config["fwdPwm"] if lin >= 0 else config["revPwm"])
+    ang_pwm = ang * (config["leftPwm"] if ang >= 0 else config["rightPwm"])
+    left = max(-255, min(255, int(round(lin_pwm - ang_pwm))))
+    right = max(-255, min(255, int(round(lin_pwm + ang_pwm))))
     return left, right
 
 
@@ -254,21 +315,21 @@ class MegaLink:
 mega = MegaLink()
 
 
-def drive_rover(left, right):
-    """left / right in -1..1 -> 'o <pwm1> <pwm2>' on the Mega (Motor 1 = left, Motor 2 = right)."""
-    l = int(round(max(-1.0, min(1.0, left)) * ROVER_MAX_PWM))
-    r = int(round(max(-1.0, min(1.0, right)) * ROVER_MAX_PWM))
+def drive_rover_pwm(left_pwm, right_pwm):
+    """Send clamped differential PWM (-255..255) to the Mega (Motor 1 = left, Motor 2 = right)."""
+    l = max(-255, min(255, int(round(left_pwm))))
+    r = max(-255, min(255, int(round(right_pwm))))
     mega.send(MegaLink.STOP_CMD if (l == 0 and r == 0) else f"o {l} {r}")
 
 
 def apply_drive():
-    left, right = wheel_speeds(state["linear"], state["angular"])
-    drive_rover(left, right)
+    l, r = wheel_pwms(state["linear"], state["angular"])
+    drive_rover_pwm(l, r)
 
 
 def stop_motors():
     state["linear"] = state["angular"] = 0.0
-    drive_rover(0.0, 0.0)
+    drive_rover_pwm(0, 0)
 
 
 def stop_arm():
@@ -300,13 +361,14 @@ def _send_ui_safe(event, payload):
         pass
 
 
-def _run_auto_sequence(flag_key, token_key, token, steps, apply_step, refresh_ts, status_event):
+def _run_auto_sequence(flag_key, token_key, token, steps_or_fn, apply_step, refresh_ts, status_event):
     """Run a repeating autonomous step sequence until disabled or superseded by token."""
     idx = 0
     while True:
         with lock:
             if not state[flag_key] or state[token_key] != token:
                 return
+            steps = steps_or_fn() if callable(steps_or_fn) else steps_or_fn
             step = steps[idx % len(steps)]
             idx += 1
             payload = apply_step(step)
@@ -322,27 +384,169 @@ def _run_auto_sequence(flag_key, token_key, token, steps, apply_step, refresh_ts
                 refresh_ts()
 
 
+def _clamp_num(val, lo, hi, default, as_int=False):
+    try:
+        n = float(val)
+        if not math.isfinite(n):
+            return default
+    except (TypeError, ValueError):
+        return default
+    n = max(lo, min(hi, n))
+    return int(round(n)) if as_int else round(n, 3)
+
+
+def _validate_and_clamp_config(data, base=None):
+    """Return a validated config dictionary merged with `base` (or current `config`)."""
+    src = data if isinstance(data, dict) else {}
+    cur = dict(base if base is not None else config)
+    return {
+        "fwdPwm": _clamp_num(src.get("fwdPwm"), 0, 255, cur["fwdPwm"], as_int=True),
+        "revPwm": _clamp_num(src.get("revPwm"), 0, 255, cur["revPwm"], as_int=True),
+        "leftPwm": _clamp_num(src.get("leftPwm"), 0, 255, cur["leftPwm"], as_int=True),
+        "rightPwm": _clamp_num(src.get("rightPwm"), 0, 255, cur["rightPwm"], as_int=True),
+        "joyDeadzone": _clamp_num(src.get("joyDeadzone"), 0.05, 0.4, cur["joyDeadzone"]),
+        "armDeadband": _clamp_num(src.get("armDeadband"), 0.05, 0.4, cur["armDeadband"]),
+        "armStepDelayUs": _clamp_num(src.get("armStepDelayUs"), 600, 4000, cur["armStepDelayUs"], as_int=True),
+        "watchdogS": _clamp_num(src.get("watchdogS"), 0.2, 3.0, cur["watchdogS"]),
+        "patrolSpeed": _clamp_num(src.get("patrolSpeed"), 0.1, 1.0, cur["patrolSpeed"]),
+        "patrolFwdS": _clamp_num(src.get("patrolFwdS"), 0.5, 10.0, cur["patrolFwdS"]),
+        "patrolTurnS": _clamp_num(src.get("patrolTurnS"), 0.3, 5.0, cur["patrolTurnS"]),
+        "patrolPauseS": _clamp_num(src.get("patrolPauseS"), 0.1, 5.0, cur["patrolPauseS"]),
+        "armSweepS": _clamp_num(src.get("armSweepS"), 0.3, 5.0, cur["armSweepS"]),
+        "armDipS": _clamp_num(src.get("armDipS"), 0.3, 5.0, cur["armDipS"]),
+        "armHoldS": _clamp_num(src.get("armHoldS"), 0.1, 5.0, cur["armHoldS"]),
+        "relayPulseMs": _clamp_num(src.get("relayPulseMs"), 50, 15000, cur["relayPulseMs"], as_int=True),
+        "buzzerBeepMs": _clamp_num(src.get("buzzerBeepMs"), 30, 5000, cur["buzzerBeepMs"], as_int=True),
+        "toastDurationMs": _clamp_num(src.get("toastDurationMs"), 1000, 8000, cur["toastDurationMs"], as_int=True),
+        "theme": "dark" if src.get("theme", cur["theme"]) == "dark" else "light",
+        "simDefault": bool(src.get("simDefault", cur["simDefault"])),
+    }
+
+
+def _atomic_write(path, text):
+    parent = os.path.dirname(path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".spartan_cfg_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _persist_config_to_code(cfg, root_dir=None):
+    """Persist validated config defaults into python/main.py, assets/app.js, and sketch/sketch.ino."""
+    repo = root_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    saved = []
+
+    py_path = os.path.join(repo, "python", "main.py")
+    if os.path.isfile(py_path):
+        with open(py_path, "r", encoding="utf-8") as f:
+            py_txt = f.read()
+        py_start = "# --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---"
+        py_end = "# --- END CONTROL PANEL DEFAULTS ---"
+        s_idx = py_txt.find(py_start)
+        e_idx = py_txt.find(py_end)
+        if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+            raise ValueError("python/main.py defaults marker block not found")
+        block = py_txt[s_idx:e_idx]
+        replacements = [
+            (r"^WATCHDOG_S\s*=.*$", f"WATCHDOG_S = {cfg['watchdogS']:.2f}          # stop rover/arm if no command for this long"),
+            (r"^FWD_PWM\s*=.*$", f"FWD_PWM = {cfg['fwdPwm']}"),
+            (r"^REV_PWM\s*=.*$", f"REV_PWM = {cfg['revPwm']}"),
+            (r"^LEFT_PWM\s*=.*$", f"LEFT_PWM = {cfg['leftPwm']}"),
+            (r"^RIGHT_PWM\s*=.*$", f"RIGHT_PWM = {cfg['rightPwm']}"),
+            (r"^ARM_DEADBAND\s*=.*$", f"ARM_DEADBAND = {cfg['armDeadband']:.2f}"),
+            (r"^ARM_STEP_DELAY_US\s*=.*$", f"ARM_STEP_DELAY_US = {cfg['armStepDelayUs']}"),
+            (r"^PATROL_SPEED\s*=.*$", f"PATROL_SPEED = {cfg['patrolSpeed']:.2f}"),
+            (r"^PATROL_FWD_S\s*=.*$", f"PATROL_FWD_S = {cfg['patrolFwdS']:.2f}"),
+            (r"^PATROL_TURN_S\s*=.*$", f"PATROL_TURN_S = {cfg['patrolTurnS']:.2f}"),
+            (r"^PATROL_PAUSE_S\s*=.*$", f"PATROL_PAUSE_S = {cfg['patrolPauseS']:.2f}"),
+            (r"^ARM_SWEEP_S\s*=.*$", f"ARM_SWEEP_S = {cfg['armSweepS']:.2f}"),
+            (r"^ARM_DIP_S\s*=.*$", f"ARM_DIP_S = {cfg['armDipS']:.2f}"),
+            (r"^ARM_HOLD_S\s*=.*$", f"ARM_HOLD_S = {cfg['armHoldS']:.2f}"),
+        ]
+        for pat, rep in replacements:
+            block, count = re.subn(pat, rep, block, count=1, flags=re.MULTILINE)
+            if count != 1:
+                raise ValueError(f"Missing expected constant line for pattern: {pat}")
+        _atomic_write(py_path, py_txt[:s_idx] + block + py_txt[e_idx:])
+        saved.append("python/main.py")
+
+    js_path = os.path.join(repo, "assets", "app.js")
+    if os.path.isfile(js_path):
+        with open(js_path, "r", encoding="utf-8") as f:
+            js_txt = f.read()
+        js_start = "// --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---"
+        js_end = "// --- END CONTROL PANEL DEFAULTS ---"
+        s_idx = js_txt.find(js_start)
+        e_idx = js_txt.find(js_end)
+        if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+            raise ValueError("assets/app.js defaults marker block not found")
+        indent = "    "
+        lines = [js_start, f"{indent}const DEFAULT_UI_CONFIG = {{"]
+        for k, v in cfg.items():
+            if isinstance(v, bool):
+                js_val = "true" if v else "false"
+            elif isinstance(v, str):
+                js_val = json.dumps(v)
+            else:
+                js_val = str(v)
+            lines.append(f"{indent}  {k}: {js_val},")
+        lines.append(f"{indent}}};")
+        lines.append(f"{indent}")
+        new_block = "\n".join(lines)
+        _atomic_write(js_path, js_txt[:s_idx] + new_block + js_txt[e_idx:])
+        saved.append("assets/app.js")
+
+    ino_path = os.path.join(repo, "sketch", "sketch.ino")
+    if os.path.isfile(ino_path):
+        with open(ino_path, "r", encoding="utf-8") as f:
+            ino_txt = f.read()
+        ino_pat = r"(unsigned\s+long\s+stepDelayUs\s*=\s*)\d+(;\s*//\s*\[CONTROL_PANEL_STEP_DELAY_US\])"
+        ino_new, count = re.subn(ino_pat, rf"\g<1>{cfg['armStepDelayUs']}\g<2>", ino_txt, count=1)
+        if count == 1:
+            _atomic_write(ino_path, ino_new)
+            saved.append("sketch/sketch.ino")
+
+    return saved
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
         was_auto = state["rover_auto"]
+        was_timed = state["timed_drive_active"]
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
+        if was_timed:
+            state["timed_drive_active"] = False
+            state["timed_drive_token"] += 1
         state["linear"] = max(-1.0, min(1.0, float(data.get("linear", 0))))
         state["angular"] = max(-1.0, min(1.0, float(data.get("angular", 0))))
         state["last_cmd"] = time.time()
         apply_drive()
     if was_auto:
         _send_ui_safe("rover_auto_state", {"active": False})
+    if was_timed:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
 
 
 def on_estop(sid, data):
     with lock:
         state["rover_auto"] = False
         state["arm_auto"] = False
+        state["timed_drive_active"] = False
         state["rover_auto_token"] += 1
         state["arm_auto_token"] += 1
+        state["timed_drive_token"] += 1
+        state["timed_left"] = 0.0
+        state["timed_right"] = 0.0
         state["relay"] = False
         state["buzzer"] = False
         stop_motors()
@@ -352,6 +556,7 @@ def on_estop(sid, data):
         mcu("stop_all")
     _send_ui_safe("rover_auto_state", {"active": False})
     _send_ui_safe("arm_auto_state", {"active": False})
+    _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     _send_ui_safe("relay_state", {"on": False})
     _send_ui_safe("buzzer_state", {"on": False})
     log("E-STOP")
@@ -359,11 +564,11 @@ def on_estop(sid, data):
 
 def on_arm_dir(sid, data):
     """Open-loop direction control (-1, 0, 1) for Base, Shoulder, End Effector."""
-    dir_b = _dir_from_val(float(data.get("base", 0)))
-    dir_s = _dir_from_val(float(data.get("shoulder", 0)))
-    dir_e = _dir_from_val(float(data.get("endEffector", 0)))
-
     with lock:
+        db = config["armDeadband"]
+        dir_b = _dir_from_val(float(data.get("base", 0)), deadband=db)
+        dir_s = _dir_from_val(float(data.get("shoulder", 0)), deadband=db)
+        dir_e = _dir_from_val(float(data.get("endEffector", 0)), deadband=db)
         was_auto = state["arm_auto"]
         if was_auto:
             state["arm_auto"] = False
@@ -379,11 +584,17 @@ def on_arm_dir(sid, data):
 def on_rover_auto(sid, data):
     enabled = bool((data or {}).get("enabled", False))
     with lock:
+        was_timed = state["timed_drive_active"]
+        if was_timed:
+            state["timed_drive_active"] = False
+            state["timed_drive_token"] += 1
         state["rover_auto"] = enabled
         state["rover_auto_token"] += 1
         token = state["rover_auto_token"]
         if not enabled:
             stop_motors()
+    if was_timed:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if not enabled:
         _send_ui_safe("rover_auto_state", {"active": False})
         log("Rover Auto Patrol: OFF")
@@ -408,7 +619,7 @@ def on_rover_auto(sid, data):
 
     threading.Thread(
         target=_run_auto_sequence,
-        args=("rover_auto", "rover_auto_token", token, ROVER_AUTO_STEPS, apply_step, refresh_ts, "rover_auto_state"),
+        args=("rover_auto", "rover_auto_token", token, _build_rover_auto_steps, apply_step, refresh_ts, "rover_auto_state"),
         daemon=True,
     ).start()
 
@@ -429,9 +640,9 @@ def on_arm_auto(sid, data):
     log("Robotic Arm Auto Sweep: ON")
 
     def apply_step(step):
-        dir_b = _dir_from_val(step["base"])
-        dir_s = _dir_from_val(step["shoulder"])
-        dir_e = _dir_from_val(step["endEffector"])
+        dir_b = _dir_from_val(step["base"], deadband=config["armDeadband"])
+        dir_s = _dir_from_val(step["shoulder"], deadband=config["armDeadband"])
+        dir_e = _dir_from_val(step["endEffector"], deadband=config["armDeadband"])
         state["arm_dir"] = [dir_b, dir_s, dir_e]
         _apply_arm_dirs(dir_b, dir_s, dir_e)
         return {
@@ -447,7 +658,7 @@ def on_arm_auto(sid, data):
 
     threading.Thread(
         target=_run_auto_sequence,
-        args=("arm_auto", "arm_auto_token", token, ARM_AUTO_STEPS, apply_step, refresh_ts, "arm_auto_state"),
+        args=("arm_auto", "arm_auto_token", token, _build_arm_auto_steps, apply_step, refresh_ts, "arm_auto_state"),
         daemon=True,
     ).start()
 
@@ -548,9 +759,140 @@ def on_buzzer(sid, data):
     log(f"Buzzer (pin 10): {'ON' if on else 'OFF'}")
 
 
+def _apply_runtime_config(new_cfg):
+    """Apply validated config for the current session and return (cfg_copy, step_delay_changed)."""
+    with lock:
+        prev_delay = config["armStepDelayUs"]
+        config.update(new_cfg)
+        snapshot = dict(config)
+        if state["linear"] or state["angular"]:
+            apply_drive()
+    if snapshot["armStepDelayUs"] != prev_delay:
+        mcu("set_arm_step_delay", snapshot["armStepDelayUs"])
+    return snapshot
+
+
+def on_update_config(sid, data):
+    new_cfg = _validate_and_clamp_config(data)
+    snapshot = _apply_runtime_config(new_cfg)
+    _send_ui_safe("config_state", {"config": snapshot, "saved": False})
+    log(
+        f"Config applied (session): pwm=[F:{snapshot['fwdPwm']} R:{snapshot['revPwm']} "
+        f"L:{snapshot['leftPwm']} R:{snapshot['rightPwm']}], "
+        f"watchdog={snapshot['watchdogS']}s, stepDelay={snapshot['armStepDelayUs']}us"
+    )
+
+
+def on_save_config(sid, data):
+    new_cfg = _validate_and_clamp_config(data)
+    snapshot = _apply_runtime_config(new_cfg)
+    try:
+        saved_files = _persist_config_to_code(snapshot)
+        _send_ui_safe("config_state", {"config": snapshot, "saved": True})
+        _send_ui_safe("save_config_result", {"ok": True, "saved_files": saved_files})
+        log(f"Config saved to code: {', '.join(saved_files)}")
+    except Exception as e:
+        _send_ui_safe("save_config_result", {"ok": False, "error": str(e)})
+        log(f"Config save failed: {e}")
+
+
+def on_timed_drive(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    left_pwm = _clamp_num(payload.get("left_pwm", 0), -255, 255, 0, as_int=True)
+    right_pwm = _clamp_num(payload.get("right_pwm", 0), -255, 255, 0, as_int=True)
+    duration_ms = _clamp_num(payload.get("duration_ms", 1000), 50, 15000, 1000, as_int=True)
+
+    with lock:
+        was_auto = state["rover_auto"]
+        if was_auto:
+            state["rover_auto"] = False
+            state["rover_auto_token"] += 1
+        state["timed_drive_token"] += 1
+        token = state["timed_drive_token"]
+        if left_pwm == 0 and right_pwm == 0:
+            state["timed_drive_active"] = False
+            state["timed_left"] = 0.0
+            state["timed_right"] = 0.0
+            stop_motors()
+        else:
+            state["timed_drive_active"] = True
+            state["linear"] = 0.0
+            state["angular"] = 0.0
+            state["timed_left"] = left_pwm / 255.0
+            state["timed_right"] = right_pwm / 255.0
+            state["last_cmd"] = time.time()
+            mega.send(f"o {left_pwm} {right_pwm}")
+
+    if was_auto:
+        _send_ui_safe("rover_auto_state", {"active": False})
+
+    if left_pwm == 0 and right_pwm == 0:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+        log("Timed PWM stopped")
+        return
+
+    log(f"Timed PWM: L={left_pwm} R={right_pwm} for {duration_ms} ms")
+    _send_ui_safe("timed_drive_state", {
+        "active": True,
+        "left_pwm": left_pwm,
+        "right_pwm": right_pwm,
+        "remaining_ms": duration_ms,
+    })
+
+    def runner():
+        end_t = time.monotonic() + (duration_ms / 1000.0)
+        while True:
+            rem_s = end_t - time.monotonic()
+            if rem_s <= 0:
+                break
+            time.sleep(min(0.05, rem_s))
+            with lock:
+                if not state["timed_drive_active"] or state["timed_drive_token"] != token:
+                    return
+                state["last_cmd"] = time.time()
+        with lock:
+            if not state["timed_drive_active"] or state["timed_drive_token"] != token:
+                return
+            state["timed_drive_active"] = False
+            state["timed_left"] = 0.0
+            state["timed_right"] = 0.0
+            stop_motors()
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+        log("Timed PWM complete")
+
+    threading.Thread(target=runner, daemon=True).start()
+
+
+def on_relay_pulse(sid, data):
+    ms = _clamp_num((data or {}).get("duration_ms"), 50, 15000, config["relayPulseMs"], as_int=True)
+    mega.send_once(f"r p {ms}")
+    log(f"Relay pulse (pin 11): {ms} ms")
+
+
+def on_buzzer_beep(sid, data):
+    ms = _clamp_num((data or {}).get("duration_ms"), 30, 5000, config["buzzerBeepMs"], as_int=True)
+    mega.send_once(f"b p {ms}")
+    log(f"Buzzer beep (pin 10): {ms} ms")
+
+
+def on_recalibrate_imu(sid, data):
+    mcu("recalibrate_imu_gyro")
+    log("IMU: recalibrating gyro bias (keep rover still ~1 s)")
+
+
+def on_set_imu_mode(sid, data):
+    use_mag = 1 if bool((data or {}).get("use_mag", False)) else 0
+    mcu("set_imu_mode", use_mag)
+    log(f"IMU fusion mode -> {'9-DOF (Mag)' if use_mag else '6-DOF (Gyro+Accel)'}")
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
                  ("relay", on_relay), ("buzzer", on_buzzer),
+                 ("update_config", on_update_config), ("save_config", on_save_config),
+                 ("timed_drive", on_timed_drive), ("relay_pulse", on_relay_pulse),
+                 ("buzzer_beep", on_buzzer_beep),
+                 ("recalibrate_imu", on_recalibrate_imu), ("set_imu_mode", on_set_imu_mode),
                  ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 
@@ -701,12 +1043,33 @@ start_standalone_depth_server()
 
 # ---------------- GPS + IMU (data comes from the sketch) ----------------
 def on_att(yaw, roll, pitch):
-    """sketch: Bridge.notify("att", yaw, roll, pitch)  (~16 Hz)"""
+    """sketch: Bridge.notify("att", yaw, roll, pitch)  (~16.7 Hz)"""
     vals = (float(yaw), float(roll), float(pitch))
     if not all(math.isfinite(v) for v in vals):     # NaN would break the JSON to the browser
         return
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    should_push = False
     with sensor_lock:
-        imu.update(yaw=vals[0], roll=vals[1], pitch=vals[2], ts=time.time())
+        imu["yaw"], imu["roll"], imu["pitch"] = vals
+        imu["ts"] = now_wall
+        if now_mono - imu["last_push"] >= IMU_MIN_PUSH_S:
+            imu["last_push"] = now_mono
+            should_push = True
+    if should_push:
+        _send_ui_safe("imu", read_imu())
+
+
+def on_imu_diag(imu_ok, mag_ok, i2c_errors, mag_mode):
+    """sketch: Bridge.notify("imu_diag", imuHealthy, magHealthy, i2cErrCount, useMagMode)  (1 Hz)"""
+    with sensor_lock:
+        imu_diag.update(
+            imu_ok=bool(int(imu_ok)),
+            mag_ok=bool(int(mag_ok)),
+            i2c_errors=int(i2c_errors),
+            mag_mode=bool(int(mag_mode)),
+            ts=time.time(),
+        )
 
 
 def on_gps_update(lat, lng, sats, valid, chars):
@@ -719,6 +1082,7 @@ def on_gps_update(lat, lng, sats, valid, chars):
 if Bridge is not None:
     try:
         Bridge.provide("att", on_att)
+        Bridge.provide("imu_diag", on_imu_diag)
         Bridge.provide("gps_update", on_gps_update)
     except Exception as e:
         print(f"Bridge.provide failed: {e}", flush=True)
@@ -735,19 +1099,28 @@ def read_gps():
 def read_imu():
     with sensor_lock:
         i = dict(imu)
+        d = dict(imu_diag)
     online = bool(i["ts"]) and time.time() - i["ts"] < IMU_STALE_S
-    return {"online": online, "yaw": round(i["yaw"], 1),
-            "roll": round(i["roll"], 1), "pitch": round(i["pitch"], 1)}
+    return {
+        "online": online,
+        "yaw": round(i["yaw"], 1),
+        "roll": round(i["roll"], 1),
+        "pitch": round(i["pitch"], 1),
+        "imu_ok": d["imu_ok"],
+        "mag_ok": d["mag_ok"],
+        "i2c_errors": d["i2c_errors"],
+        "mag_mode": d["mag_mode"],
+    }
 
 
 def imu_loop():
-    # 10 Hz push so the compass / horizon in the browser move smoothly
+    # Low-rate heartbeat for stale/offline status and diagnostics when att stops arriving
     while True:
         try:
             web_ui.send_message("imu", read_imu())
         except Exception as e:
             print(f"imu_loop error: {e}", flush=True)
-        time.sleep(0.1)
+        time.sleep(1.0)
 
 
 threading.Thread(target=imu_loop, daemon=True).start()
@@ -858,19 +1231,24 @@ def telemetry_loop():
         with lock:
             # Safety: stop rover/arm if the browser stops sending commands
             now = time.time()
-            if (state["linear"] or state["angular"]) and now - state["last_cmd"] > WATCHDOG_S:
+            wd = config["watchdogS"]
+            if (state["linear"] or state["angular"]) and now - state["last_cmd"] > wd:
                 stop_motors()
                 log("Watchdog: no commands, motors stopped")
-            if any(state["arm_dir"]) and now - state["last_arm_cmd"] > WATCHDOG_S:
+            if any(state["arm_dir"]) and now - state["last_arm_cmd"] > wd:
                 stop_arm()
                 log("Watchdog: no arm commands, arm stopped")
-            left, right = wheel_speeds(state["linear"], state["angular"])
+            if state["timed_drive_active"]:
+                l_pwm = state["timed_left"] * 255.0
+                r_pwm = state["timed_right"] * 255.0
+            else:
+                l_pwm, r_pwm = wheel_pwms(state["linear"], state["angular"])
         try:
             web_ui.send_message("telemetry", {
                 "battery": 87,                    # TODO: real reading
                 "heading": read_imu()["yaw"],     # raw yaw; the dashboard applies sign/offset
                 "gps": read_gps(),
-                "rpm": [round(left * 130), round(right * 130)],   # estimate from command
+                "rpm": [round(l_pwm * 1.3), round(r_pwm * 1.3)],   # estimate from PWM command
             })
         except Exception as e:
             print(f"telemetry_loop error: {e}", flush=True)

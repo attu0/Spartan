@@ -55,7 +55,7 @@ Servo endEffectorServo;
 int servoAngle = 75;
 
 // Step interval in microseconds (smaller = faster). Same as the old sketch.
-const unsigned long STEP_DELAY_US = 1500;
+unsigned long stepDelayUs = 1500; // [CONTROL_PANEL_STEP_DELAY_US]
 
 // Safety backstop on the MCU: if the Python side dies mid-move, stop the arm.
 // Must be longer than the longest Auto Sweep step (1.4 s).
@@ -88,10 +88,14 @@ int  get_motor_x();
 int  get_motor_y();
 void set_servo_angle(int angle);
 int  get_servo_angle();
+void set_arm_step_delay(int delayUs);
+int  get_arm_step_delay();
 void bridge_drive(float left, float right);
 void bridge_arm(int base, int shoulder, int elbow);
 void bridge_pump(int on);
 int  clampDirection(int direction);
+void recalibrate_imu_gyro();
+void set_imu_mode(int useMag);
 
 // ============================================================
 // IMU (HW-290: accel/gyro @0x68 + magnetometer @0x2C) + Madgwick
@@ -104,11 +108,9 @@ const float MAG_SCALE = 3750.0;        // LSB/G at +-8 G
 const uint32_t IMU_LOOP_MS = 20;       // 50 Hz fusion
 const float RAD2DEG = 57.29578f;
 
-// 1 = at boot, rotate the board through all orientations for 15 s (rover ignores
-//     commands until it finishes).
-// 0 = skip it and use the saved values below. Run once with 1, copy the numbers
-//     printed on the Monitor into these arrays, then set this to 0.
-#define IMU_CALIBRATE_MAG 1
+// 0 = skip blocking 15 s 3D mag dance at boot (recommended for assembled rover)
+// 1 = run 15 s boot mag calibration (only when board is separated & rotated in 3D)
+#define IMU_CALIBRATE_MAG 0
 const float MAG_OFFSET_SAVED[3] = {0, 0, 0};
 const float MAG_SCALE_SAVED[3]  = {1, 1, 1};
 
@@ -119,11 +121,19 @@ float mmin[3] = {1e9, 1e9, 1e9}, mmax[3] = {-1e9, -1e9, -1e9};
 float moff[3] = {0, 0, 0}, msc[3] = {1, 1, 1};
 float mraw[3] = {0, 0, 0};
 
-void writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
+bool imuHealthy = false;
+bool magHealthy = false;
+bool useMagMode = false;               // 6-DOF (gyro+accel) default avoids motor/chassis mag distortion
+uint8_t consecutiveI2cErrors = 0;
+uint32_t i2cErrorCount = 0;
+uint32_t lastImuRecoveryMs = 0;
+uint32_t lastImuDiagMs = 0;
+
+bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
   Wire.beginTransmission(addr);
   Wire.write(reg);
   Wire.write(val);
-  Wire.endTransmission();
+  return Wire.endTransmission() == 0;
 }
 
 bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
@@ -144,8 +154,8 @@ bool readIMU(float a[3], float g[3]) {
   uint8_t b[14];
   if (!readRegs(MPU, 0x3B, b, 14)) return false;
   for (int i = 0; i < 3; i++) {
-    a[i] = s16be(b[2 * i], b[2 * i + 1]) / 16384.0;     // g
-    g[i] = s16be(b[8 + 2 * i], b[9 + 2 * i]) / 131.0;   // deg/s
+    a[i] = s16be(b[2 * i], b[2 * i + 1]) / 16384.0f;    // g (+-2g)
+    g[i] = s16be(b[8 + 2 * i], b[9 + 2 * i]) / 131.0f;  // deg/s (+-250 dps)
   }
   return true;
 }
@@ -164,97 +174,160 @@ void calibratedMag(float &cx, float &cy, float &cz) {
   cz = (mraw[2] - moff[2]) * msc[2];
 }
 
-void imuBegin() {
-  Monitor.begin();
+bool imuInitSensors() {
   Wire.begin();
-  Wire.setClock(400000);
-  delay(200);
+  Wire.setClock(100000);               // 100 kHz standard mode for EMI immunity on assembled chassis
+  delay(20);
 
-  writeReg(MPU, 0x6B, 0x00);           // wake
-  writeReg(MPU, 0x6A, 0x00);           // master mode off
-  writeReg(MPU, 0x37, 0x02);           // bypass so the mag is visible
+  if (!writeReg(MPU, 0x6B, 0x00)) { imuHealthy = false; return false; } // wake
   delay(10);
-  writeReg(MAG, 0x0B, 0x08);           // +-8 G
-  writeReg(MAG, 0x0A, 0xCF);           // continuous mode
-  delay(50);
+  bool ok = writeReg(MPU, 0x1A, 0x03)  // ~44 Hz DLPF rejects stepper/track vibration
+         && writeReg(MPU, 0x1B, 0x00)  // gyro +-250 deg/s
+         && writeReg(MPU, 0x1C, 0x00)  // accel +-2 g
+         && writeReg(MPU, 0x6A, 0x00)  // master mode off
+         && writeReg(MPU, 0x37, 0x02); // bypass so mag is visible
+  imuHealthy = ok;
+  if (!ok) return false;
 
-  // 1) gyro bias: keep the board still
-  Monitor.println("Keep the board STILL for 2 s (gyro bias)...");
-  float a[3], g[3], sum[3] = {0, 0, 0};
-  for (int i = 0; i < 100; i++) {
-    if (readIMU(a, g)) for (int k = 0; k < 3; k++) sum[k] += g[k];
-    delay(20);
-  }
-  for (int k = 0; k < 3; k++) gbias[k] = sum[k] / 100.0;
-
-  // 2) magnetometer calibration
-#if IMU_CALIBRATE_MAG
-  Monitor.println("ROTATE the board in ALL directions for 15 s (mag calibration)...");
-  uint32_t t0 = millis();
-  while (millis() - t0 < 15000) {
-    if (readMag()) {
-      for (int k = 0; k < 3; k++) {
-        if (mraw[k] < mmin[k]) mmin[k] = mraw[k];
-        if (mraw[k] > mmax[k]) mmax[k] = mraw[k];
-      }
-    }
-    delay(10);
-  }
-  float r[3], avg = 0;
-  for (int k = 0; k < 3; k++) {
-    moff[k] = (mmax[k] + mmin[k]) / 2;
-    r[k] = (mmax[k] - mmin[k]) / 2;
-    avg += r[k] / 3;
-  }
-  for (int k = 0; k < 3; k++) msc[k] = (r[k] > 0.01) ? avg / r[k] : 1.0;
-#else
-  for (int k = 0; k < 3; k++) { moff[k] = MAG_OFFSET_SAVED[k]; msc[k] = MAG_SCALE_SAVED[k]; }
-#endif
-
-  Monitor.print("mag offset: ");
-  Monitor.print(moff[0], 3); Monitor.print(' ');
-  Monitor.print(moff[1], 3); Monitor.print(' ');
-  Monitor.println(moff[2], 3);
-  Monitor.print("mag scale:  ");
-  Monitor.print(msc[0], 3); Monitor.print(' ');
-  Monitor.print(msc[1], 3); Monitor.print(' ');
-  Monitor.println(msc[2], 3);
-
-  // 3) Madgwick warm-up: hold still so it converges to the current orientation
-  Monitor.println("Hold the board STILL again for 2 s (filter warm-up)...");
-  filter.begin(1000.0 / IMU_LOOP_MS);
-  delay(1500);
-  readIMU(a, g);
-  readMag();
-  float wx, wy, wz;
-  calibratedMag(wx, wy, wz);
-  for (int i = 0; i < 3000; i++)
-    filter.update(0, 0, 0, a[0], a[1], a[2], wx, wy, wz);
-
-  Monitor.println("IMU running. Attitude is sent to main.py.");
+  delay(10);
+  magHealthy = writeReg(MAG, 0x0B, 0x08) && writeReg(MAG, 0x0A, 0xCF);
+  return true;
 }
 
-// Called every pass of loop(). NON-blocking so the stepper pulsing keeps its timing.
+void calibrateGyroBias() {
+  float a[3], g[3], sum[3] = {0, 0, 0};
+  int valid = 0;
+  for (int i = 0; i < 50; i++) {
+    if (readIMU(a, g)) {
+      for (int k = 0; k < 3; k++) sum[k] += g[k];
+      valid++;
+    }
+    delay(15);
+  }
+  if (valid > 0) {
+    for (int k = 0; k < 3; k++) gbias[k] = sum[k] / valid;
+  }
+}
+
+void warmUpFilter() {
+  float a[3], g[3];
+  filter.begin(1000.0f / IMU_LOOP_MS);
+  if (readIMU(a, g)) {
+    for (int i = 0; i < 200; i++) {
+      filter.updateIMU(0, 0, 0, a[0], a[1], a[2]);
+    }
+  }
+}
+
+void imuBegin() {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (imuInitSensors()) break;
+    i2cErrorCount++;
+    delay(50);
+  }
+
+  if (imuHealthy) {
+    Monitor.println("IMU: calibrating gyro bias (keep still ~0.8 s)...");
+    calibrateGyroBias();
+  } else {
+    Monitor.println("IMU: MPU6050 not detected at boot; will auto-retry in loop.");
+  }
+
+  for (int k = 0; k < 3; k++) { moff[k] = MAG_OFFSET_SAVED[k]; msc[k] = MAG_SCALE_SAVED[k]; }
+
+#if IMU_CALIBRATE_MAG
+  if (magHealthy) {
+    Monitor.println("ROTATE the board in ALL directions for 15 s (mag calibration)...");
+    uint32_t t0 = millis();
+    while (millis() - t0 < 15000) {
+      if (readMag()) {
+        for (int k = 0; k < 3; k++) {
+          if (mraw[k] < mmin[k]) mmin[k] = mraw[k];
+          if (mraw[k] > mmax[k]) mmax[k] = mraw[k];
+        }
+      }
+      delay(10);
+    }
+    float r[3], avg = 0;
+    for (int k = 0; k < 3; k++) {
+      moff[k] = (mmax[k] + mmin[k]) / 2;
+      r[k] = (mmax[k] - mmin[k]) / 2;
+      avg += r[k] / 3;
+    }
+    for (int k = 0; k < 3; k++) msc[k] = (r[k] > 0.01) ? avg / r[k] : 1.0;
+  }
+#endif
+
+  warmUpFilter();
+  Monitor.println("IMU task ready (50 Hz non-blocking).");
+}
+
+void recalibrate_imu_gyro() {
+  if (!imuHealthy) {
+    if (!imuInitSensors()) return;
+  }
+  calibrateGyroBias();
+  warmUpFilter();
+}
+
+void set_imu_mode(int useMag) {
+  useMagMode = (useMag != 0) && magHealthy;
+}
+
+// Called every pass of loop(). NON-blocking so stepper pulsing and IMU timing stay crisp.
 void imuTask() {
   static uint32_t next = 0;
   static uint32_t n = 0;
   uint32_t nowMs = millis();
+
+  if (nowMs - lastImuDiagMs >= 1000) {
+    lastImuDiagMs = nowMs;
+    Bridge.notify("imu_diag", imuHealthy ? 1 : 0, magHealthy ? 1 : 0, (long)i2cErrorCount, useMagMode ? 1 : 0);
+  }
+
   if ((int32_t)(nowMs - next) < 0) return;                          // not due yet
   next = ((int32_t)(nowMs - next) > (int32_t)(2 * IMU_LOOP_MS))
            ? nowMs + IMU_LOOP_MS                                    // fell behind: resync
            : next + IMU_LOOP_MS;
 
+  if (!imuHealthy) {
+    if (nowMs - lastImuRecoveryMs >= 1000) {
+      lastImuRecoveryMs = nowMs;
+      if (imuInitSensors()) {
+        calibrateGyroBias();
+        warmUpFilter();
+        consecutiveI2cErrors = 0;
+      }
+    }
+    return;
+  }
+
   float a[3], g[3];
-  if (!readIMU(a, g)) return;
-  readMag();
-  float cx, cy, cz;
-  calibratedMag(cx, cy, cz);
+  if (!readIMU(a, g)) {
+    i2cErrorCount++;
+    if (++consecutiveI2cErrors >= 10 && (nowMs - lastImuRecoveryMs >= 500)) {
+      lastImuRecoveryMs = nowMs;
+      consecutiveI2cErrors = 0;
+      Wire.end();
+      if (imuInitSensors()) {
+        warmUpFilter();
+      }
+    }
+    return;
+  }
+  consecutiveI2cErrors = 0;
 
-  // gyro in deg/s, accel in g, mag normalised internally by the filter
-  filter.update(g[0] - gbias[0], g[1] - gbias[1], g[2] - gbias[2],
-                a[0], a[1], a[2], cx, cy, cz);
+  if (useMagMode && magHealthy && readMag()) {
+    float cx, cy, cz;
+    calibratedMag(cx, cy, cz);
+    filter.update(g[0] - gbias[0], g[1] - gbias[1], g[2] - gbias[2],
+                  a[0], a[1], a[2], cx, cy, cz);
+  } else {
+    filter.updateIMU(g[0] - gbias[0], g[1] - gbias[1], g[2] - gbias[2],
+                     a[0], a[1], a[2]);
+  }
 
-  if (++n % 3 == 0) {                                               // ~16 Hz to Python
+  if (++n % 3 == 0) {                                               // ~16.7 Hz to Python
     float yaw   = wrap360(filter.getYawRadians() * RAD2DEG);
     float roll  = filter.getRollRadians() * RAD2DEG;
     float pitch = filter.getPitchRadians() * RAD2DEG;
@@ -298,10 +371,11 @@ void gpsTask() {
 
 void setup() {
   Bridge.begin();   // must come first, before any Bridge.provide()
+  Monitor.begin();
 
-  // Onboard 8x13 LED matrix
+  // Onboard 8x13 LED matrix (non-blocking frame updates in matrixTask)
   matrix.begin();
-  matrix.loadSequence(animation);
+  matrix.loadFrame(animation[0]);
 
   pinMode(A_STEP_PIN, OUTPUT);
   pinMode(A_DIR_PIN, OUTPUT);
@@ -340,6 +414,10 @@ void setup() {
 
   Bridge.provide("set_servo_angle", set_servo_angle);
   Bridge.provide("get_servo_angle", get_servo_angle);
+  Bridge.provide("set_arm_step_delay", set_arm_step_delay);
+  Bridge.provide("get_arm_step_delay", get_arm_step_delay);
+  Bridge.provide("recalibrate_imu_gyro", recalibrate_imu_gyro);
+  Bridge.provide("set_imu_mode", set_imu_mode);
 
   // Compatibility wrappers
   Bridge.provide("drive", bridge_drive);   // no-op: rover is not on this board
@@ -361,19 +439,19 @@ void armTask() {
   unsigned long now = micros();
 
   // Base (X)
-  if (directionBase != 0 && (now - lastStepMicrosBase >= STEP_DELAY_US)) {
+  if (directionBase != 0 && (now - lastStepMicrosBase >= stepDelayUs)) {
     lastStepMicrosBase = now;
     motorX->step();
   }
 
   // Hand / End Effector (Y)
-  if (directionHand != 0 && (now - lastStepMicrosHand >= STEP_DELAY_US)) {
+  if (directionHand != 0 && (now - lastStepMicrosHand >= stepDelayUs)) {
     lastStepMicrosHand = now;
     motorY->step();
   }
 
   // Shoulder: Z and A pulse together so the pair never drifts out of step
-  if (directionShoulder != 0 && (now - lastStepMicrosShoulder >= STEP_DELAY_US)) {
+  if (directionShoulder != 0 && (now - lastStepMicrosShoulder >= stepDelayUs)) {
     lastStepMicrosShoulder = now;
     motorZ->step();
     digitalWrite(A_STEP_PIN, HIGH);
@@ -396,14 +474,23 @@ void armTask() {
   }
 }
 
+void matrixTask() {
+  static size_t frameIdx = 0;
+  static unsigned long lastFrameMs = 0;
+  constexpr size_t FRAME_COUNT = sizeof(animation) / sizeof(animation[0]);
+  unsigned long nowMs = millis();
+  if (nowMs - lastFrameMs >= animation[frameIdx][4]) {
+    lastFrameMs = nowMs;
+    frameIdx = (frameIdx + 1) % FRAME_COUNT;
+    matrix.loadFrame(animation[frameIdx]);
+  }
+}
+
 void loop() {
-  // Sensors first: GPS bytes must be drained often, and the IMU is paced with millis().
+  // Sensors first: GPS bytes must be drained often, and IMU runs non-blocking at 50 Hz.
   gpsTask();
   imuTask();
-
-  // Plays one pass of the loaded sequence (500 ms per frame)
-  matrix.playSequence();
-
+  matrixTask();
   armTask();
 }
 
@@ -505,6 +592,16 @@ void set_servo_angle(int angle) {
 
 int get_servo_angle() {
   return servoAngle;
+}
+
+void set_arm_step_delay(int delayUs) {
+  if (delayUs < 600) delayUs = 600;
+  if (delayUs > 5000) delayUs = 5000;
+  stepDelayUs = static_cast<unsigned long>(delayUs);
+}
+
+int get_arm_step_delay() {
+  return static_cast<int>(stepDelayUs);
 }
 
 // ============================================================

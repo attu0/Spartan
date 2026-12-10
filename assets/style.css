@@ -461,7 +461,7 @@
       border-radius: 50%;
       pointer-events: none;
       z-index: 1;
-      transition: transform 0.12s linear, opacity 0.25s ease;
+      transition: opacity 0.25s ease;
       opacity: 0.4;
     }
     .joy-compass-ring.live { opacity: 1; }
@@ -699,6 +699,34 @@
       font-weight: 700;
       color: var(--text-muted);
       white-space: nowrap;
+    }
+
+    .arm-dir-btn {
+      background: var(--dpad-bg);
+      border: 1px solid var(--dpad-border);
+      color: var(--text-main);
+      border-radius: 5px;
+      padding: 5px 8px;
+      min-width: 60px;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: all 0.12s ease;
+    }
+    .arm-dir-btn:hover {
+      border-color: var(--arduino-teal);
+    }
+    .arm-dir-btn:active, .arm-dir-btn.active {
+      background: var(--arduino-teal-dim);
+      border-color: var(--arduino-teal-bright);
+      color: var(--arduino-teal-bright);
+      box-shadow: inset 0 0 8px rgba(0, 151, 157, 0.25);
     }
 
     .ee-joy-track {
@@ -1144,6 +1172,7 @@
       .joy-stick { width: 50px; height: 50px; }
       .ee-joy-track { height: 34px; }
       .ee-joy-knob { width: 36px; height: 28px; }
+      .arm-dir-btn { min-height: 36px; padding: 6px 10px; font-size: 11px; }
       .dpad-grid { grid-template-columns: repeat(3, 78px); grid-template-rows: repeat(3, 60px); }
       .dpad-btn { font-size: 13px; }
       input[type="range"] { height: 28px; }
@@ -1221,6 +1250,8 @@
     .nav-fix.warn { color: var(--status-amber); }
     .nav-fix.bad  { color: var(--status-red); }
     .nav-map-link { display: block; text-align: center; text-decoration: none; margin-top: 4px; }
+    .nav-actions { display: flex; gap: 6px; margin-top: 4px; }
+    .nav-actions .btn-secondary { flex: 1; text-align: center; }
 
     /* ---- Wi-Fi / IP popup ---- */
     .wifi-card { width: min(420px, 100%); }
@@ -1233,5 +1264,91 @@
     .wifi-ip-val {
       font-family: 'IBM Plex Mono', monospace; font-size: 15px; font-weight: 700;
       color: var(--arduino-teal-bright); margin-right: auto; user-select: text;
+    }
+
+    /* ---- Control Panel Modal ---- */
+    .ctrl-card { width: min(1040px, 100%); }
+    .ctrl-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ctrl-badge {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 99px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-panel-sub);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .ctrl-badge.session { color: var(--status-amber); border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.12); }
+    .ctrl-badge.saved { color: var(--status-green); border-color: rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.12); }
+    .ctrl-badge.dirty { color: var(--status-cyan); border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.12); }
+    .ctrl-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .ctrl-box { display: flex; flex-direction: column; gap: 10px; }
+    .ctrl-row { display: flex; flex-direction: column; gap: 4px; }
+    .ctrl-row label, .ctrl-inline-3 label, .ctrl-pulse-row label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ctrl-range-wrap { display: flex; align-items: center; gap: 10px; }
+    .ctrl-range-wrap input[type="range"] { flex: 1; accent-color: var(--arduino-teal); cursor: pointer; }
+    .ctrl-val {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--arduino-teal-bright);
+      min-width: 56px;
+      text-align: right;
+    }
+    .ctrl-num, .ctrl-select {
+      background: var(--bg-brick);
+      border: 1px solid var(--border-color);
+      color: var(--text-main);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 5px;
+      width: 100%;
+      min-width: 0;
+      outline: none;
+      user-select: text;
+    }
+    .ctrl-range-wrap .ctrl-num { width: 72px; flex-shrink: 0; text-align: right; }
+    .ctrl-num:focus, .ctrl-select:focus { border-color: var(--arduino-teal); }
+    .ctrl-preview {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--bg-brick);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      padding: 6px 9px;
+    }
+    .ctrl-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+    .ctrl-preset-btn { flex: 1; min-width: 58px; text-align: center; }
+    .ctrl-inline-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .ctrl-runner-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+    .ctrl-runner-bar .ctrl-val { margin-left: auto; min-width: 90px; }
+    .ctrl-pulse-row { display: grid; grid-template-columns: 1fr 90px auto; align-items: center; gap: 8px; }
+    .ctrl-pulse-row label { margin: 0; }
+    .ctrl-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .ctrl-check input { accent-color: var(--arduino-teal); width: 15px; height: 15px; cursor: pointer; }
+    @media (max-width: 780px) {
+      .ctrl-grid { grid-template-columns: minmax(0, 1fr); }
     }
     .nav-map-link.disabled { pointer-events: none; opacity: .45; }

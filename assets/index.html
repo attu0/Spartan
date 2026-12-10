@@ -127,7 +127,7 @@
           <canvas id="armCanvas" width="420" height="225"></canvas>
         </div>
 
-        <!-- 3-DOF Open-Loop Spring-Return Direction Sliders -->
+        <!-- 3-DOF Open-Loop Spring-Return Direction Sliders & Joint Buttons -->
         <div class="arm-controls-wrap">
           <div class="ee-joy-card">
             <div class="slider-top">
@@ -135,12 +135,12 @@
               <span class="slider-val" id="dirBaseTxt">HOLD / 0.00</span>
             </div>
             <div class="ee-joy-track-row">
-              <span class="ee-end-lbl">◄ -</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="-1" title="Hold to rotate Base Left (-1)">◄ Left</button>
               <div class="ee-joy-track" id="baseJoyTrack" data-axis="base" title="Drag Left/Right for Base yaw direction; releases to center">
                 <div class="ee-joy-center-mark"></div>
                 <div class="ee-joy-knob" id="baseJoyKnob"></div>
               </div>
-              <span class="ee-end-lbl">+ ►</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="1" title="Hold to rotate Base Right (+1)">Right ►</button>
             </div>
           </div>
 
@@ -150,12 +150,12 @@
               <span class="slider-val" id="dirShoulderTxt">HOLD / 0.00</span>
             </div>
             <div class="ee-joy-track-row">
-              <span class="ee-end-lbl">◄ -</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="-1" title="Hold to move Shoulder Down (-1)">▼ Down</button>
               <div class="ee-joy-track" id="shoulderJoyTrack" data-axis="shoulder" title="Drag Left/Right for Shoulder direction; releases to center">
                 <div class="ee-joy-center-mark"></div>
                 <div class="ee-joy-knob" id="shoulderJoyKnob"></div>
               </div>
-              <span class="ee-end-lbl">+ ►</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="1" title="Hold to move Shoulder Up (+1)">Up ▲</button>
             </div>
           </div>
 
@@ -165,12 +165,12 @@
               <span class="slider-val" id="dirEeTxt">HOLD / 0.00</span>
             </div>
             <div class="ee-joy-track-row">
-              <span class="ee-end-lbl">◄ -</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="-1" title="Hold to move End Effector Down (-1)">▼ Down</button>
               <div class="ee-joy-track" id="eeJoyTrack" data-axis="endEffector" title="Drag Left/Right for End Effector joint direction; releases to center">
                 <div class="ee-joy-center-mark"></div>
                 <div class="ee-joy-knob" id="eeJoyKnob"></div>
               </div>
-              <span class="ee-end-lbl">+ ►</span>
+              <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="1" title="Hold to move End Effector Up (+1)">Up ▲</button>
             </div>
           </div>
         </div>
@@ -260,6 +260,8 @@
         <span class="sb-divider">|</span>
         <button class="sb-item sb-res-btn" id="resBtn" title="System Resources Logger">📈 Resources</button>
         <span class="sb-divider">|</span>
+        <button class="sb-item sb-res-btn" id="ctrlBtn" title="PWM, Speed, Duration &amp; UI Control Panel">🎛️ Controls</button>
+        <span class="sb-divider">|</span>
       </div>
 
       <div class="sb-right">
@@ -324,6 +326,12 @@
           <div class="res-chart-title">Heading (Yaw)</div>
           <canvas id="compassCanvas"></canvas>
           <div class="nav-big" id="navYaw">NO DATA</div>
+          <div class="nav-row"><span>Sensor (I2C)</span><strong id="navImuHealth">--</strong></div>
+          <div class="nav-row"><span>Fusion Mode</span><strong id="navImuMode">6-DOF</strong></div>
+          <div class="nav-actions">
+            <button class="btn-secondary" id="navCalGyroBtn" type="button" title="Re-zero gyro bias while rover is stationary">Zero Gyro</button>
+            <button class="btn-secondary" id="navImuModeBtn" type="button" title="Switch between 6-DOF (Gyro+Accel) and 9-DOF (+Magnetometer)">Use 9-DOF</button>
+          </div>
         </div>
         <div class="res-chart-box nav-box">
           <div class="res-chart-title">Attitude (Roll / Pitch)</div>
@@ -393,6 +401,175 @@
         </table>
       </div>
       <div class="res-hint" id="logHint">Exports as Google Sheets / Excel compatible CSV (e.g. img1, lat, lon, disease).</div>
+    </div>
+  </div>
+
+  <!-- CONTROL PANEL MODAL (PWM, SPEEDS, DURATIONS & UI CONFIGS) -->
+  <div class="res-modal" id="ctrlModal" aria-hidden="true">
+    <div class="res-card ctrl-card" role="dialog" aria-label="Control panel for PWM, durations and UI configs">
+      <div class="res-head">
+        <span class="res-title">Control Panel · PWM &amp; Configs</span>
+        <span class="ctrl-badge" id="ctrlStatusBadge">Code Defaults</span>
+        <div class="ctrl-head-actions">
+          <button class="btn-secondary" id="ctrlApplyBtn" title="Apply changes for this browser/server session only">Apply (Session)</button>
+          <button class="btn-primary ctrl-btn-save" id="ctrlSaveBtn" title="Persist current configuration directly into the source code">💾 Save to Code</button>
+          <button class="btn-secondary" id="ctrlResetBtn" title="Revert to saved code defaults">↺ Reset</button>
+        </div>
+        <button class="res-close" id="ctrlClose" title="Close">×</button>
+      </div>
+
+      <div class="ctrl-grid">
+        <!-- 1. ROVER PWM & DRIVE SPEED -->
+        <div class="res-chart-box ctrl-box">
+          <div class="res-chart-title">Rover Directional PWM (Joystick &amp; D-Pad)</div>
+          <div class="ctrl-row">
+            <label for="cfgFwdPwm">Forward PWM (0–255)</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgFwdPwm" min="0" max="255" step="1" />
+              <input type="number" class="ctrl-num" id="cfgFwdPwmNum" min="0" max="255" step="1" />
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgRevPwm">Backward PWM (0–255)</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgRevPwm" min="0" max="255" step="1" />
+              <input type="number" class="ctrl-num" id="cfgRevPwmNum" min="0" max="255" step="1" />
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgLeftPwm">Turn Left PWM (0–255)</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgLeftPwm" min="0" max="255" step="1" />
+              <input type="number" class="ctrl-num" id="cfgLeftPwmNum" min="0" max="255" step="1" />
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgRightPwm">Turn Right PWM (0–255)</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgRightPwm" min="0" max="255" step="1" />
+              <input type="number" class="ctrl-num" id="cfgRightPwmNum" min="0" max="255" step="1" />
+            </div>
+          </div>
+          <div class="ctrl-preview" id="ctrlPwmPreview">Fwd: +100/+100 · Rev: -100/-100 · L: -70/+70 · R: +70/-70</div>
+        </div>
+
+        <!-- 2. TIMED PWM TEST RUNNER -->
+        <div class="res-chart-box ctrl-box">
+          <div class="res-chart-title">Timed PWM Runner (Duration Test)</div>
+          <div class="ctrl-presets">
+            <button class="btn-secondary ctrl-preset-btn" data-pwm-preset="fwd" type="button">Fwd</button>
+            <button class="btn-secondary ctrl-preset-btn" data-pwm-preset="rev" type="button">Rev</button>
+            <button class="btn-secondary ctrl-preset-btn" data-pwm-preset="left" type="button">Turn L</button>
+            <button class="btn-secondary ctrl-preset-btn" data-pwm-preset="right" type="button">Turn R</button>
+          </div>
+          <div class="ctrl-inline-3">
+            <label>Left PWM
+              <input type="number" class="ctrl-num" id="testPwmL" min="-255" max="255" step="1" value="80" />
+            </label>
+            <label>Right PWM
+              <input type="number" class="ctrl-num" id="testPwmR" min="-255" max="255" step="1" value="80" />
+            </label>
+            <label>Duration (ms)
+              <input type="number" class="ctrl-num" id="testPwmDurMs" min="50" max="15000" step="50" value="1500" />
+            </label>
+          </div>
+          <div class="ctrl-runner-bar">
+            <button class="btn-primary" id="testPwmRunBtn" type="button">▶ Run Timed PWM</button>
+            <button class="btn-secondary" id="testPwmStopBtn" type="button">■ Stop</button>
+            <span class="ctrl-val" id="testPwmStatus">Idle</span>
+          </div>
+        </div>
+
+        <!-- 3. AUTONOMOUS DURATIONS & ARM STEP SPEED -->
+        <div class="res-chart-box ctrl-box">
+          <div class="res-chart-title">Auto Patrol &amp; Arm Sweep Durations</div>
+          <div class="ctrl-row">
+            <label for="cfgPatrolSpeed">Patrol Speed</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgPatrolSpeed" min="0.10" max="1.00" step="0.05" />
+              <span class="ctrl-val" id="cfgPatrolSpeedVal">60%</span>
+            </div>
+          </div>
+          <div class="ctrl-inline-3">
+            <label>Fwd (s)
+              <input type="number" class="ctrl-num" id="cfgPatrolFwdS" min="0.5" max="10.0" step="0.1" />
+            </label>
+            <label>Turn (s)
+              <input type="number" class="ctrl-num" id="cfgPatrolTurnS" min="0.3" max="5.0" step="0.1" />
+            </label>
+            <label>Pause (s)
+              <input type="number" class="ctrl-num" id="cfgPatrolPauseS" min="0.1" max="5.0" step="0.1" />
+            </label>
+          </div>
+          <div class="ctrl-inline-3">
+            <label>Arm Sweep (s)
+              <input type="number" class="ctrl-num" id="cfgArmSweepS" min="0.3" max="5.0" step="0.1" />
+            </label>
+            <label>Arm Dip (s)
+              <input type="number" class="ctrl-num" id="cfgArmDipS" min="0.3" max="5.0" step="0.1" />
+            </label>
+            <label>Arm Hold (s)
+              <input type="number" class="ctrl-num" id="cfgArmHoldS" min="0.1" max="5.0" step="0.1" />
+            </label>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgArmStepDelayUs">Arm Step Delay (µs, lower = faster)</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgArmStepDelayUs" min="600" max="4000" step="50" />
+              <span class="ctrl-val" id="cfgArmStepDelayUsVal">1500 µs</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. ACTUATOR PULSES & INPUT / UI CONFIGS -->
+        <div class="res-chart-box ctrl-box">
+          <div class="res-chart-title">Actuator Pulses &amp; UI Configs</div>
+          <div class="ctrl-pulse-row">
+            <label for="cfgRelayPulseMs">Relay Pulse (ms)</label>
+            <input type="number" class="ctrl-num" id="cfgRelayPulseMs" min="50" max="15000" step="50" />
+            <button class="btn-secondary" id="ctrlRelayPulseBtn" type="button">⚡ Pulse</button>
+          </div>
+          <div class="ctrl-pulse-row">
+            <label for="cfgBuzzerBeepMs">Buzzer Beep (ms)</label>
+            <input type="number" class="ctrl-num" id="cfgBuzzerBeepMs" min="30" max="5000" step="20" />
+            <button class="btn-secondary" id="ctrlBuzzerBeepBtn" type="button">🔊 Beep</button>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgJoyDeadzone">Joystick Deadzone</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgJoyDeadzone" min="0.05" max="0.40" step="0.01" />
+              <span class="ctrl-val" id="cfgJoyDeadzoneVal">0.15</span>
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <label for="cfgArmDeadband">Arm Deadband</label>
+            <div class="ctrl-range-wrap">
+              <input type="range" id="cfgArmDeadband" min="0.05" max="0.40" step="0.01" />
+              <span class="ctrl-val" id="cfgArmDeadbandVal">0.15</span>
+            </div>
+          </div>
+          <div class="ctrl-inline-3">
+            <label>Watchdog (s)
+              <input type="number" class="ctrl-num" id="cfgWatchdogS" min="0.2" max="3.0" step="0.1" />
+            </label>
+            <label>Toast (ms)
+              <input type="number" class="ctrl-num" id="cfgToastDurationMs" min="1000" max="8000" step="200" />
+            </label>
+            <label>Default Theme
+              <select class="ctrl-select" id="cfgTheme">
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
+          </div>
+          <label class="ctrl-check">
+            <input type="checkbox" id="cfgSimDefault" />
+            <span>Start in Sim Mode on page load</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="res-hint" id="ctrlHint">Changes apply to this session only unless you click Save to Code.</div>
     </div>
   </div>
 

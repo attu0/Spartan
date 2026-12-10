@@ -1,4 +1,31 @@
 // ==================== APPLICATION STATE ====================
+    // --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---
+    const DEFAULT_UI_CONFIG = {
+      fwdPwm: 100,
+      revPwm: 100,
+      leftPwm: 70,
+      rightPwm: 70,
+      joyDeadzone: 0.15,
+      armDeadband: 0.15,
+      armStepDelayUs: 1500,
+      watchdogS: 0.5,
+      patrolSpeed: 0.6,
+      patrolFwdS: 2.5,
+      patrolTurnS: 1.2,
+      patrolPauseS: 0.6,
+      armSweepS: 1.4,
+      armDipS: 1.2,
+      armHoldS: 0.6,
+      relayPulseMs: 1000,
+      buzzerBeepMs: 300,
+      toastDurationMs: 3200,
+      theme: "light",
+      simDefault: false,
+    };
+    // --- END CONTROL PANEL DEFAULTS ---
+    let uiConfig = { ...DEFAULT_UI_CONFIG };
+    let ctrlSessionModified = false;
+
     let isSimMode = false;
     let isConnected = false;
     const socket = io();
@@ -17,7 +44,6 @@
     // 3-DOF Arm Joint State (integrated open-loop simulation + direction commands)
     let armCur = { base: 90, shoulder: 115, endEffector: 75 };
     let armDir = { base: 0, shoulder: 0, endEffector: 0 };
-    const ARM_DEADBAND = 0.15;
 
     // Plant Leaf CNN State
     let currentLeafSample = 'early_blight';
@@ -74,7 +100,7 @@
       const t = document.getElementById('toastAlert');
       t.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
+      toastTimer = setTimeout(() => t.classList.remove('show'), uiConfig.toastDurationMs);
       return false;
     }
 
@@ -93,8 +119,8 @@
     const simToggle = document.getElementById('simToggle');
     const simLabel = document.getElementById('simLabel');
 
-    simToggle.addEventListener('click', () => {
-      isSimMode = !isSimMode;
+    function setSimMode(enabled) {
+      isSimMode = !!enabled;
       simToggle.classList.toggle('active', isSimMode);
       simLabel.textContent = isSimMode ? 'Sim Mode: ON' : 'Sim Mode: OFF';
 
@@ -106,6 +132,7 @@
         setArmAuto(false, true);
         setRelay(false, true);
         setBuzzer(false, true);
+        stopTimedDriveUI(true);
         roverState.dir = 'STOP';
         roverState.rpmL = 0;
         roverState.rpmR = 0;
@@ -114,15 +141,26 @@
         detectedBBox = null;
         logSerial('Sim Mode: OFF — Hardware standby');
       }
-    });
+    }
+
+    simToggle.addEventListener('click', () => setSimMode(!isSimMode));
+
+    function applyTheme(next) {
+      const theme = next === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('themeIcon').textContent = theme === 'dark' ? '☀️' : '🌙';
+      document.getElementById('themeTxt').textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+      const sel = document.getElementById('cfgTheme');
+      if (sel) sel.value = theme;
+    }
 
     document.getElementById('themeBtn').addEventListener('click', () => {
-      const html = document.documentElement;
-      const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-      html.setAttribute('data-theme', next);
-      document.getElementById('themeIcon').textContent = next === 'dark' ? '☀️' : '🌙';
-      document.getElementById('themeTxt').textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+      const cur = document.documentElement.getAttribute('data-theme');
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
     });
+
+    applyTheme(uiConfig.theme);
+    if (uiConfig.simDefault) setSimMode(true);
 
     // ==================== SOCKET.IO CONNECTION ====================
     const linkPill = document.getElementById('linkPill');
@@ -136,13 +174,18 @@
       connectBtn.textContent = up ? 'Reconnect' : 'Connect UNO Q';
     }
 
-    socket.on('connect', () => { setLink(true, 'UNO Q linked'); logSerial('Connected to UNO Q'); });
+    socket.on('connect', () => {
+      setLink(true, 'UNO Q linked');
+      logSerial('Connected to UNO Q');
+      if (ctrlSessionModified) socket.emit('update_config', uiConfig);
+    });
     socket.on('disconnect', () => {
       setLink(false, 'Link lost');
       setRoverAuto(false, true);
       setArmAuto(false, true);
       setRelay(false, true);
       setBuzzer(false, true);
+      stopTimedDriveUI(true);
       stopDriveLocal();
       stopArmLocal();
       logSerial('Link lost - rover & arm stop after 0.5 s without commands');
@@ -202,16 +245,33 @@
     let roverAutoTimer = null;
     let roverAutoIdx = 0;
 
-    const ROVER_AUTO_STEPS = [
-      { dir: 'FORWARD',  linear: 0.6,  angular: 0.0,  ms: 2500, label: 'Patrol: Forward' },
-      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
-      { dir: 'RIGHT',    linear: 0.0,  angular: -0.6, ms: 1200, label: 'Patrol: Turn Right' },
-      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
-      { dir: 'FORWARD',  linear: 0.6,  angular: 0.0,  ms: 2500, label: 'Patrol: Forward' },
-      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
-      { dir: 'LEFT',     linear: 0.0,  angular: 0.6,  ms: 1200, label: 'Patrol: Turn Left' },
-      { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: 600,  label: 'Patrol: Pause' },
-    ];
+    function getRoverAutoSteps() {
+      const spd = uiConfig.patrolSpeed;
+      const fwd = Math.round(uiConfig.patrolFwdS * 1000);
+      const turn = Math.round(uiConfig.patrolTurnS * 1000);
+      const pause = Math.round(uiConfig.patrolPauseS * 1000);
+      return [
+        { dir: 'FORWARD',  linear: spd,  angular: 0.0,  ms: fwd,   label: 'Patrol: Forward' },
+        { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: pause, label: 'Patrol: Pause' },
+        { dir: 'RIGHT',    linear: 0.0,  angular: -spd, ms: turn,  label: 'Patrol: Turn Right' },
+        { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: pause, label: 'Patrol: Pause' },
+        { dir: 'FORWARD',  linear: spd,  angular: 0.0,  ms: fwd,   label: 'Patrol: Forward' },
+        { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: pause, label: 'Patrol: Pause' },
+        { dir: 'LEFT',     linear: 0.0,  angular: spd,  ms: turn,  label: 'Patrol: Turn Left' },
+        { dir: 'STOP',     linear: 0.0,  angular: 0.0,  ms: pause, label: 'Patrol: Pause' },
+      ];
+    }
+
+    function computeWheelPwms(lin, ang) {
+      const l = Math.max(-1, Math.min(1, Number(lin || 0)));
+      const a = Math.max(-1, Math.min(1, Number(ang || 0)));
+      const linPwm = l * (l >= 0 ? uiConfig.fwdPwm : uiConfig.revPwm);
+      const angPwm = a * (a >= 0 ? uiConfig.leftPwm : uiConfig.rightPwm);
+      return [
+        Math.max(-255, Math.min(255, Math.round(linPwm - angPwm))),
+        Math.max(-255, Math.min(255, Math.round(linPwm + angPwm))),
+      ];
+    }
 
     function pushDrive() { if (isConnected) socket.emit('drive', driveCmd); }
     function setDriveCmd(linear, angular) {
@@ -230,11 +290,12 @@
     }
 
     function applyRoverMotionVisual(dir, lin, ang) {
+      const [pwmL, pwmR] = computeWheelPwms(lin, ang);
       roverState.dir = dir;
       roverState.vy = lin;
       roverState.vx = -ang;
-      roverState.rpmL = Math.round((lin - ang * 0.7) * 130);
-      roverState.rpmR = Math.round((lin + ang * 0.7) * 130);
+      roverState.rpmL = Math.round(pwmL * 1.3);
+      roverState.rpmR = Math.round(pwmR * 1.3);
       document.getElementById('roverStateTxt').textContent = dir === 'STOP' ? (roverAutoActive ? 'AUTO' : 'Standby') : (roverAutoActive ? `AUTO · ${dir}` : dir);
       document.getElementById('roverVecTxt').textContent = dir === 'STOP' ? 'Idle' : dir;
     }
@@ -253,8 +314,9 @@
 
     function runRoverAutoSimStep() {
       if (!roverAutoActive || isConnected) return;
-      const step = ROVER_AUTO_STEPS[roverAutoIdx % ROVER_AUTO_STEPS.length];
-      roverAutoIdx = (roverAutoIdx + 1) % ROVER_AUTO_STEPS.length;
+      const steps = getRoverAutoSteps();
+      const step = steps[roverAutoIdx % steps.length];
+      roverAutoIdx = (roverAutoIdx + 1) % steps.length;
       applyRoverMotionVisual(step.dir, step.linear, step.angular);
       updateRoverAutoUI(true, step.label);
       roverAutoTimer = setTimeout(runRoverAutoSimStep, step.ms);
@@ -308,17 +370,22 @@
     function setRoverDrive(dir) {
       if (!requireActiveHardware()) return;
       if (roverAutoActive) setRoverAuto(false);
+      stopTimedDriveUI(true);
       roverState.dir = dir;
-      // linear: +forward, angular: +left (matches main.py)
+      // linear: +forward, angular: +left (matches main.py and full joystick throw)
       let lin = 0, ang = 0;
-      if (dir === 'FORWARD')       { roverState.rpmL = 120;  roverState.rpmR = 120;  roverState.vx = 0;  roverState.vy = 1;  lin = 0.6; }
-      else if (dir === 'BACKWARD') { roverState.rpmL = -120; roverState.rpmR = -120; roverState.vx = 0;  roverState.vy = -1; lin = -0.6; }
-      else if (dir === 'LEFT')     { roverState.rpmL = -95;  roverState.rpmR = 95;   roverState.vx = -1; roverState.vy = 0;  ang = 0.6; }
-      else if (dir === 'RIGHT')    { roverState.rpmL = 95;   roverState.rpmR = -95;  roverState.vx = 1;  roverState.vy = 0;  ang = -0.6; }
-      else                         { roverState.rpmL = 0; roverState.rpmR = 0; roverState.vx = 0; roverState.vy = 0; }
+      if (dir === 'FORWARD')       { roverState.vx = 0;  roverState.vy = 1;  lin = 1; }
+      else if (dir === 'BACKWARD') { roverState.vx = 0;  roverState.vy = -1; lin = -1; }
+      else if (dir === 'LEFT')     { roverState.vx = -1; roverState.vy = 0;  ang = 1; }
+      else if (dir === 'RIGHT')    { roverState.vx = 1;  roverState.vy = 0;  ang = -1; }
+      else                         { roverState.vx = 0;  roverState.vy = 0; }
+
+      const [pwmL, pwmR] = computeWheelPwms(lin, ang);
+      roverState.rpmL = Math.round(pwmL * 1.3);
+      roverState.rpmR = Math.round(pwmR * 1.3);
 
       document.getElementById('roverStateTxt').textContent = dir === 'STOP' ? 'Standby' : dir;
-      document.getElementById('roverVecTxt').textContent = dir === 'STOP' ? 'Idle' : dir;
+      document.getElementById('roverVecTxt').textContent = dir === 'STOP' ? 'Idle' : `${dir} (${pwmL}/${pwmR})`;
       setDriveCmd(lin, ang);
     }
 
@@ -327,6 +394,7 @@
       setArmAuto(false, true);
       setRelay(false, true);
       setBuzzer(false, true);
+      stopTimedDriveUI(true);
       stopDriveLocal();
       stopArmLocal();
       if (isConnected) socket.emit('estop', {});
@@ -400,7 +468,9 @@
     const KEYDIR = { w:'FORWARD', arrowup:'FORWARD', s:'BACKWARD', arrowdown:'BACKWARD',
                      a:'LEFT', arrowleft:'LEFT', d:'RIGHT', arrowright:'RIGHT' };
     window.addEventListener('keydown', (e) => {
-      if (document.activeElement.tagName === 'INPUT') return;
+      const tag = document.activeElement ? document.activeElement.tagName : '';
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (document.querySelector('.res-modal.show')) return;
       const k = e.key.toLowerCase();
       if (k === ' ') { e.preventDefault(); emergencyStop(); return; }
       if (KEYDIR[k] && !e.repeat) { heldKeys.add(k); setRoverDrive(KEYDIR[k]); }
@@ -419,13 +489,13 @@
     // 4-Way Cardinal Virtual Joystick (Up, Down, Left, Right only — no diagonals)
     const joyBase = document.getElementById('joyBase');
     const joyStick = document.getElementById('joyStick');
-    const JOY_DEADZONE = 0.15;
     let joyDragging = false;
 
     function handleJoyMove(clientX, clientY) {
       if (!joyDragging) return;
       if (!requireActiveHardware()) { joyDragging = false; return; }
       if (roverAutoActive) setRoverAuto(false);
+      stopTimedDriveUI(true);
       const rect = joyBase.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
@@ -446,13 +516,14 @@
 
       let nx = +(dx / maxR).toFixed(2);
       let ny = +(-dy / maxR).toFixed(2);
-      if (Math.abs(nx) < JOY_DEADZONE) nx = 0;
-      if (Math.abs(ny) < JOY_DEADZONE) ny = 0;
+      if (Math.abs(nx) < uiConfig.joyDeadzone) nx = 0;
+      if (Math.abs(ny) < uiConfig.joyDeadzone) ny = 0;
 
+      const [pwmL, pwmR] = computeWheelPwms(ny, -nx);
       roverState.vx = nx;
       roverState.vy = ny;
-      roverState.rpmL = Math.round((ny + nx * 0.7) * 130);
-      roverState.rpmR = Math.round((ny - nx * 0.7) * 130);
+      roverState.rpmL = Math.round(pwmL * 1.3);
+      roverState.rpmR = Math.round(pwmR * 1.3);
 
       if (ny > 0) roverState.dir = 'FORWARD';
       else if (ny < 0) roverState.dir = 'BACKWARD';
@@ -494,14 +565,19 @@
     let armAutoTimer = null;
     let armAutoIdx = 0;
 
-    const ARM_AUTO_STEPS = [
-      { base: 0.6,  shoulder: 0.4,  endEffector: 0.5,  ms: 1400, label: 'Sweep Right' },
-      { base: 0.0,  shoulder: -0.5, endEffector: -0.6, ms: 1200, label: 'Dip & Scan' },
-      { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: 600,  label: 'Hold Frame' },
-      { base: -0.6, shoulder: 0.5,  endEffector: 0.6,  ms: 1400, label: 'Sweep Left' },
-      { base: 0.0,  shoulder: -0.4, endEffector: -0.5, ms: 1200, label: 'Dip & Scan' },
-      { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: 600,  label: 'Hold Frame' },
-    ];
+    function getArmAutoSteps() {
+      const sweep = Math.round(uiConfig.armSweepS * 1000);
+      const dip = Math.round(uiConfig.armDipS * 1000);
+      const hold = Math.round(uiConfig.armHoldS * 1000);
+      return [
+        { base: 0.6,  shoulder: 0.4,  endEffector: 0.5,  ms: sweep, label: 'Sweep Right' },
+        { base: 0.0,  shoulder: -0.5, endEffector: -0.6, ms: dip,   label: 'Dip & Scan' },
+        { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: hold,  label: 'Hold Frame' },
+        { base: -0.6, shoulder: 0.5,  endEffector: 0.6,  ms: sweep, label: 'Sweep Left' },
+        { base: 0.0,  shoulder: -0.4, endEffector: -0.5, ms: dip,   label: 'Dip & Scan' },
+        { base: 0.0,  shoulder: 0.0,  endEffector: 0.0,  ms: hold,  label: 'Hold Frame' },
+      ];
+    }
 
     function pushArmDir() {
       if (isConnected && !armAutoActive) socket.emit('arm_dir', armDir);
@@ -511,10 +587,10 @@
       ARM_SLIDERS.forEach(({ key, txtId, pos, neg }) => {
         const val = armDir[key];
         const el = document.getElementById(txtId);
-        const isActive = Math.abs(val) > ARM_DEADBAND;
+        const isActive = Math.abs(val) > uiConfig.armDeadband;
         el.classList.toggle('active', isActive);
-        if (val > ARM_DEADBAND) el.textContent = `${pos} / +${val.toFixed(2)}`;
-        else if (val < -ARM_DEADBAND) el.textContent = `${neg} / ${val.toFixed(2)}`;
+        if (val > uiConfig.armDeadband) el.textContent = `${pos} / +${val.toFixed(2)}`;
+        else if (val < -uiConfig.armDeadband) el.textContent = `${neg} / ${val.toFixed(2)}`;
         else el.textContent = 'HOLD / 0.00';
       });
     }
@@ -541,8 +617,9 @@
 
     function runArmAutoSimStep() {
       if (!armAutoActive || isConnected) return;
-      const step = ARM_AUTO_STEPS[armAutoIdx % ARM_AUTO_STEPS.length];
-      armAutoIdx = (armAutoIdx + 1) % ARM_AUTO_STEPS.length;
+      const steps = getArmAutoSteps();
+      const step = steps[armAutoIdx % steps.length];
+      armAutoIdx = (armAutoIdx + 1) % steps.length;
       armDir.base = step.base;
       armDir.shoulder = step.shoulder;
       armDir.endEffector = step.endEffector;
@@ -644,6 +721,7 @@
 
     function stopArmLocal() {
       activeArmSlider = null;
+      document.querySelectorAll('.arm-dir-btn.active').forEach(b => b.classList.remove('active'));
       ARM_SLIDERS.forEach(({ key, knobId }) => {
         const knob = document.getElementById(knobId);
         knob.classList.remove('dragging');
@@ -663,7 +741,7 @@
       const dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
       knob.style.transform = `translateX(${dx}px)`;
       const nx = +(dx / maxX).toFixed(2);
-      armDir[key] = Math.abs(nx) < ARM_DEADBAND ? 0 : nx;
+      armDir[key] = Math.abs(nx) < uiConfig.armDeadband ? 0 : nx;
       syncArmStream();
     }
 
@@ -692,6 +770,38 @@
     window.addEventListener('pointermove', (e) => handleArmSliderMove(e.clientX));
     window.addEventListener('pointerup', resetArmSlider);
     window.addEventListener('pointercancel', resetArmSlider);
+
+    // Momentary joint buttons alongside each arm slider (matching rover D-pad hold behavior)
+    document.querySelectorAll('.arm-dir-btn').forEach(btn => {
+      const axis = btn.dataset.armAxis;
+      const dir = Number(btn.dataset.armDir || 0);
+      const release = () => {
+        if (!btn.classList.contains('active')) return;
+        btn.classList.remove('active');
+        armDir[axis] = 0;
+        syncArmKnobsToDir();
+        syncArmStream();
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (!requireActiveHardware()) return;
+        if (armAutoActive) setArmAuto(false);
+        if (btn.setPointerCapture) btn.setPointerCapture(e.pointerId);
+        document.querySelectorAll(`.arm-dir-btn[data-arm-axis="${axis}"]`).forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeArmSlider = null;
+        armDir[axis] = dir;
+        syncArmKnobsToDir();
+        syncArmStream();
+      });
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointercancel', release);
+    });
+    const releaseAllArmBtns = () => {
+      if (document.querySelector('.arm-dir-btn.active')) stopArmLocal();
+    };
+    window.addEventListener('blur', releaseAllArmBtns);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllArmBtns(); });
 
     window.addEventListener('blur', () => { if (armTimer) stopArmLocal(); });
     document.addEventListener('visibilitychange', () => { if (document.hidden && armTimer) stopArmLocal(); });
@@ -1179,9 +1289,10 @@
 
       // Open-loop velocity integration (direction only, holds position when centered)
       if (isConnected || isSimMode) {
-        armCur.base = (armCur.base + armDir.base * 1.8 + 360) % 360;
-        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.25));
-        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.5));
+        const armSpeedScale = 1500 / Math.max(600, uiConfig.armStepDelayUs);
+        armCur.base = (armCur.base + armDir.base * 1.8 * armSpeedScale + 360) % 360;
+        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.25 * armSpeedScale));
+        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.5 * armSpeedScale));
       }
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
@@ -1655,9 +1766,16 @@
   const $ = id => document.getElementById(id);
   const modal = $('navModal');
   const nav = {
-    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0 },
+    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0, imu_ok: false, mag_ok: false, i2c_errors: 0, mag_mode: false },
     gps: { lat: 0, lon: 0, sats: 0, fix: false, chars: 0, online: false, ts: 0 },
   };
+  let compassUnwrapped = null;
+  function unwrappedCompassRot(h) {
+    const target = -h;
+    if (compassUnwrapped === null) { compassUnwrapped = target; return target; }
+    compassUnwrapped += ((target - compassUnwrapped + 540) % 360) - 180;
+    return compassUnwrapped;
+  }
   const CARDS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
   const norm360 = d => ((d % 360) + 360) % 360;
   const heading = () => norm360(HEADING_SIGN * nav.imu.yaw + HEADING_OFFSET);
@@ -1750,7 +1868,12 @@
     const joyRing = $('joyCompassRing');
     if (joyRing) {
       joyRing.classList.toggle('live', live);
-      joyRing.style.transform = `rotate(${live ? -h : 0}deg)`;
+      if (live) {
+        joyRing.style.transform = `rotate(${unwrappedCompassRot(h)}deg)`;
+      } else {
+        compassUnwrapped = null;
+        joyRing.style.transform = 'rotate(0deg)';
+      }
     }
     $('navLiveDot').classList.toggle('flash', live || gpsLive());
     if (!isOpen()) return;
@@ -1758,6 +1881,28 @@
     $('navYaw').textContent = live ? `${Math.round(h) % 360}° ${cardinal(h)}` : 'NO DATA';
     $('navRoll').textContent = live ? `${(ROLL_SIGN * nav.imu.roll).toFixed(1)}°` : '--';
     $('navPitch').textContent = live ? `${(PITCH_SIGN * nav.imu.pitch).toFixed(1)}°` : '--';
+    const healthEl = $('navImuHealth');
+    if (healthEl) {
+      if (!isConnected && isSimMode) {
+        healthEl.textContent = 'SIM MODE';
+        healthEl.className = 'nav-fix ok';
+      } else if (!isConnected) {
+        healthEl.textContent = 'OFFLINE';
+        healthEl.className = 'nav-fix bad';
+      } else {
+        healthEl.textContent = nav.imu.imu_ok
+          ? `OK (Err: ${nav.imu.i2c_errors})`
+          : `I2C FAIL (Err: ${nav.imu.i2c_errors})`;
+        healthEl.className = 'nav-fix ' + (nav.imu.imu_ok ? 'ok' : 'bad');
+      }
+    }
+    const modeEl = $('navImuMode');
+    const modeBtn = $('navImuModeBtn');
+    if (modeEl) modeEl.textContent = nav.imu.mag_mode ? '9-DOF (Mag)' : '6-DOF (Gyro+Acc)';
+    if (modeBtn) {
+      modeBtn.textContent = nav.imu.mag_mode ? 'Use 6-DOF' : 'Use 9-DOF';
+      modeBtn.disabled = isConnected && !nav.imu.mag_ok && !nav.imu.mag_mode;
+    }
     drawCompass(); drawHorizon();
 
     const gp = nav.gps, on = gpsLive(), fix = on && gp.fix;
@@ -1782,8 +1927,35 @@
   // ---- live data from main.py ----
   socket.on('imu', m => {
     if (!m) return;
-    nav.imu = { yaw: +m.yaw || 0, roll: +m.roll || 0, pitch: +m.pitch || 0, online: !!m.online, ts: Date.now() };
+    nav.imu = {
+      yaw: +m.yaw || 0,
+      roll: +m.roll || 0,
+      pitch: +m.pitch || 0,
+      online: !!m.online,
+      imu_ok: !!m.imu_ok,
+      mag_ok: !!m.mag_ok,
+      i2c_errors: m.i2c_errors | 0,
+      mag_mode: !!m.mag_mode,
+      ts: m.online ? Date.now() : 0,
+    };
     render();
+  });
+
+  $('navCalGyroBtn').addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    if (isConnected) socket.emit('recalibrate_imu', {});
+    else logSerial('Sim Mode: Gyro zeroed');
+  });
+
+  $('navImuModeBtn').addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    const nextMag = !nav.imu.mag_mode;
+    if (isConnected) {
+      socket.emit('set_imu_mode', { use_mag: nextMag });
+    } else {
+      nav.imu.mag_mode = nextMag;
+      render();
+    }
   });
   socket.on('telemetry', t => {
     const g = t && t.gps; if (!g) return;
@@ -1802,7 +1974,8 @@
     const t = Date.now();
     simHdg = norm360(simHdg + roverState.vx * 4);                    // turning right increases heading
     nav.imu = { yaw: HEADING_SIGN * (simHdg - HEADING_OFFSET), roll: Math.sin(t / 900) * 3,
-                pitch: Math.sin(t / 1300) * 2, online: true, ts: t };
+                pitch: Math.sin(t / 1300) * 2, online: true, imu_ok: true, mag_ok: true, i2c_errors: 0,
+                mag_mode: nav.imu.mag_mode, ts: t };
     if (++simN % 10 === 0) {
       nav.gps = { lat: roverState.lat, lon: roverState.lon, sats: 9, fix: true, chars: simN * 8, online: true, ts: t };
       $('satTxt').textContent = 9;
@@ -1909,4 +2082,358 @@
   }
   tickClock();
   setInterval(tickClock, 1000);
+})();
+
+// ==================== CONTROL PANEL (PWM, DURATIONS & UI CONFIGS) ====================
+let stopTimedDriveUI = () => {};
+(function () {
+  const modal = document.getElementById('ctrlModal');
+  const openBtn = document.getElementById('ctrlBtn');
+  const closeBtn = document.getElementById('ctrlClose');
+  const applyBtn = document.getElementById('ctrlApplyBtn');
+  const saveBtn = document.getElementById('ctrlSaveBtn');
+  const resetBtn = document.getElementById('ctrlResetBtn');
+  const badge = document.getElementById('ctrlStatusBadge');
+  const hint = document.getElementById('ctrlHint');
+  const pwmPreview = document.getElementById('ctrlPwmPreview');
+
+  const testPwmL = document.getElementById('testPwmL');
+  const testPwmR = document.getElementById('testPwmR');
+  const testPwmDurMs = document.getElementById('testPwmDurMs');
+  const testPwmRunBtn = document.getElementById('testPwmRunBtn');
+  const testPwmStopBtn = document.getElementById('testPwmStopBtn');
+  const testPwmStatus = document.getElementById('testPwmStatus');
+
+  let timedSimTimer = null;
+  let timedCountdownTimer = null;
+  let timedEndMs = 0;
+
+  function setStatusBadge(mode, text) {
+    badge.className = 'ctrl-badge' + (mode ? ` ${mode}` : '');
+    badge.textContent = text;
+  }
+
+  function clampNum(val, lo, hi, fallback, asInt = false) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    const c = Math.max(lo, Math.min(hi, n));
+    return asInt ? Math.round(c) : +c.toFixed(3);
+  }
+
+  function bindRangeAndNum(rangeId, numId, lo, hi) {
+    const r = document.getElementById(rangeId);
+    const n = document.getElementById(numId);
+    r.addEventListener('input', () => {
+      n.value = r.value;
+      markDirty();
+      refreshPreviews();
+    });
+    n.addEventListener('input', () => {
+      const v = clampNum(n.value, lo, hi, Number(r.value), true);
+      r.value = v;
+      markDirty();
+      refreshPreviews();
+    });
+  }
+
+  function bindRangeAndLabel(rangeId, labelId, fmt) {
+    const r = document.getElementById(rangeId);
+    const l = document.getElementById(labelId);
+    r.addEventListener('input', () => {
+      l.textContent = fmt(Number(r.value));
+      markDirty();
+    });
+  }
+
+  function markDirty() {
+    setStatusBadge('dirty', 'Unsaved Edits');
+  }
+
+  function readFormConfig() {
+    return {
+      fwdPwm: clampNum(document.getElementById('cfgFwdPwmNum').value, 0, 255, uiConfig.fwdPwm, true),
+      revPwm: clampNum(document.getElementById('cfgRevPwmNum').value, 0, 255, uiConfig.revPwm, true),
+      leftPwm: clampNum(document.getElementById('cfgLeftPwmNum').value, 0, 255, uiConfig.leftPwm, true),
+      rightPwm: clampNum(document.getElementById('cfgRightPwmNum').value, 0, 255, uiConfig.rightPwm, true),
+      joyDeadzone: clampNum(document.getElementById('cfgJoyDeadzone').value, 0.05, 0.40, uiConfig.joyDeadzone),
+      armDeadband: clampNum(document.getElementById('cfgArmDeadband').value, 0.05, 0.40, uiConfig.armDeadband),
+      armStepDelayUs: clampNum(document.getElementById('cfgArmStepDelayUs').value, 600, 4000, uiConfig.armStepDelayUs, true),
+      watchdogS: clampNum(document.getElementById('cfgWatchdogS').value, 0.2, 3.0, uiConfig.watchdogS),
+      patrolSpeed: clampNum(document.getElementById('cfgPatrolSpeed').value, 0.1, 1.0, uiConfig.patrolSpeed),
+      patrolFwdS: clampNum(document.getElementById('cfgPatrolFwdS').value, 0.5, 10.0, uiConfig.patrolFwdS),
+      patrolTurnS: clampNum(document.getElementById('cfgPatrolTurnS').value, 0.3, 5.0, uiConfig.patrolTurnS),
+      patrolPauseS: clampNum(document.getElementById('cfgPatrolPauseS').value, 0.1, 5.0, uiConfig.patrolPauseS),
+      armSweepS: clampNum(document.getElementById('cfgArmSweepS').value, 0.3, 5.0, uiConfig.armSweepS),
+      armDipS: clampNum(document.getElementById('cfgArmDipS').value, 0.3, 5.0, uiConfig.armDipS),
+      armHoldS: clampNum(document.getElementById('cfgArmHoldS').value, 0.1, 5.0, uiConfig.armHoldS),
+      relayPulseMs: clampNum(document.getElementById('cfgRelayPulseMs').value, 50, 15000, uiConfig.relayPulseMs, true),
+      buzzerBeepMs: clampNum(document.getElementById('cfgBuzzerBeepMs').value, 30, 5000, uiConfig.buzzerBeepMs, true),
+      toastDurationMs: clampNum(document.getElementById('cfgToastDurationMs').value, 1000, 8000, uiConfig.toastDurationMs, true),
+      theme: document.getElementById('cfgTheme').value === 'dark' ? 'dark' : 'light',
+      simDefault: !!document.getElementById('cfgSimDefault').checked,
+    };
+  }
+
+  function refreshPreviews() {
+    const f = Number(document.getElementById('cfgFwdPwmNum').value || 0);
+    const b = Number(document.getElementById('cfgRevPwmNum').value || 0);
+    const l = Number(document.getElementById('cfgLeftPwmNum').value || 0);
+    const r = Number(document.getElementById('cfgRightPwmNum').value || 0);
+    pwmPreview.textContent = `Fwd: +${f}/+${f} · Rev: -${b}/-${b} · L: -${l}/+${l} · R: +${r}/-${r}`;
+  }
+
+  function writeFormConfig(cfg) {
+    document.getElementById('cfgFwdPwm').value = cfg.fwdPwm;
+    document.getElementById('cfgFwdPwmNum').value = cfg.fwdPwm;
+    document.getElementById('cfgRevPwm').value = cfg.revPwm;
+    document.getElementById('cfgRevPwmNum').value = cfg.revPwm;
+    document.getElementById('cfgLeftPwm').value = cfg.leftPwm;
+    document.getElementById('cfgLeftPwmNum').value = cfg.leftPwm;
+    document.getElementById('cfgRightPwm').value = cfg.rightPwm;
+    document.getElementById('cfgRightPwmNum').value = cfg.rightPwm;
+
+    document.getElementById('cfgJoyDeadzone').value = cfg.joyDeadzone;
+    document.getElementById('cfgJoyDeadzoneVal').textContent = Number(cfg.joyDeadzone).toFixed(2);
+    document.getElementById('cfgArmDeadband').value = cfg.armDeadband;
+    document.getElementById('cfgArmDeadbandVal').textContent = Number(cfg.armDeadband).toFixed(2);
+    document.getElementById('cfgArmStepDelayUs').value = cfg.armStepDelayUs;
+    document.getElementById('cfgArmStepDelayUsVal').textContent = `${cfg.armStepDelayUs} µs`;
+    document.getElementById('cfgWatchdogS').value = cfg.watchdogS;
+
+    document.getElementById('cfgPatrolSpeed').value = cfg.patrolSpeed;
+    document.getElementById('cfgPatrolSpeedVal').textContent = `${Math.round(cfg.patrolSpeed * 100)}%`;
+    document.getElementById('cfgPatrolFwdS').value = cfg.patrolFwdS;
+    document.getElementById('cfgPatrolTurnS').value = cfg.patrolTurnS;
+    document.getElementById('cfgPatrolPauseS').value = cfg.patrolPauseS;
+    document.getElementById('cfgArmSweepS').value = cfg.armSweepS;
+    document.getElementById('cfgArmDipS').value = cfg.armDipS;
+    document.getElementById('cfgArmHoldS').value = cfg.armHoldS;
+
+    document.getElementById('cfgRelayPulseMs').value = cfg.relayPulseMs;
+    document.getElementById('cfgBuzzerBeepMs').value = cfg.buzzerBeepMs;
+    document.getElementById('cfgToastDurationMs').value = cfg.toastDurationMs;
+    document.getElementById('cfgTheme').value = cfg.theme;
+    document.getElementById('cfgSimDefault').checked = !!cfg.simDefault;
+    refreshPreviews();
+  }
+
+  function applySessionConfig(cfg, logChange = true) {
+    uiConfig = { ...cfg };
+    writeFormConfig(uiConfig);
+    applyTheme(uiConfig.theme);
+    ctrlSessionModified = true;
+    setStatusBadge('session', 'Session Only');
+    if (isConnected) socket.emit('update_config', uiConfig);
+    if (logChange) {
+      hint.textContent = 'Applied for this session only (reverts to code defaults on reload).';
+      logSerial(`Session config applied: F=${uiConfig.fwdPwm} B=${uiConfig.revPwm} L=${uiConfig.leftPwm} R=${uiConfig.rightPwm}`);
+    }
+  }
+
+  bindRangeAndNum('cfgFwdPwm', 'cfgFwdPwmNum', 0, 255);
+  bindRangeAndNum('cfgRevPwm', 'cfgRevPwmNum', 0, 255);
+  bindRangeAndNum('cfgLeftPwm', 'cfgLeftPwmNum', 0, 255);
+  bindRangeAndNum('cfgRightPwm', 'cfgRightPwmNum', 0, 255);
+  bindRangeAndLabel('cfgPatrolSpeed', 'cfgPatrolSpeedVal', v => `${Math.round(v * 100)}%`);
+  bindRangeAndLabel('cfgArmStepDelayUs', 'cfgArmStepDelayUsVal', v => `${Math.round(v)} µs`);
+  bindRangeAndLabel('cfgJoyDeadzone', 'cfgJoyDeadzoneVal', v => v.toFixed(2));
+  bindRangeAndLabel('cfgArmDeadband', 'cfgArmDeadbandVal', v => v.toFixed(2));
+
+  ['cfgPatrolFwdS', 'cfgPatrolTurnS', 'cfgPatrolPauseS', 'cfgArmSweepS', 'cfgArmDipS',
+   'cfgArmHoldS', 'cfgRelayPulseMs', 'cfgBuzzerBeepMs', 'cfgWatchdogS',
+   'cfgToastDurationMs', 'cfgTheme', 'cfgSimDefault'].forEach(id => {
+    document.getElementById(id).addEventListener('change', markDirty);
+  });
+
+  applyBtn.addEventListener('click', () => {
+    applySessionConfig(readFormConfig(), true);
+  });
+
+  saveBtn.addEventListener('click', () => {
+    const next = readFormConfig();
+    uiConfig = { ...next };
+    writeFormConfig(uiConfig);
+    applyTheme(uiConfig.theme);
+    if (!isConnected) {
+      ctrlSessionModified = true;
+      setStatusBadge('session', 'Session Only');
+      hint.textContent = 'UNO Q offline — applied for this session only. Connect to UNO Q to save into source files.';
+      logSerial('Save to Code requires UNO Q connection (applied to session only)');
+      return;
+    }
+    ctrlSessionModified = false;
+    setStatusBadge('dirty', 'Saving…');
+    hint.textContent = 'Writing defaults to python/main.py, assets/app.js and sketch/sketch.ino…';
+    socket.emit('save_config', uiConfig);
+  });
+
+  resetBtn.addEventListener('click', () => {
+    uiConfig = { ...DEFAULT_UI_CONFIG };
+    ctrlSessionModified = false;
+    writeFormConfig(uiConfig);
+    applyTheme(uiConfig.theme);
+    if (isConnected) socket.emit('update_config', uiConfig);
+    setStatusBadge('', 'Code Defaults');
+    hint.textContent = 'Reverted to saved code defaults.';
+    logSerial('Control Panel reset to code defaults');
+  });
+
+  // ---- Timed PWM Runner ----
+  function startCountdown(durationMs, labelPrefix) {
+    clearInterval(timedCountdownTimer);
+    timedEndMs = Date.now() + durationMs;
+    const tick = () => {
+      const rem = Math.max(0, timedEndMs - Date.now());
+      testPwmStatus.textContent = rem > 0 ? `${labelPrefix} (${(rem / 1000).toFixed(1)}s)` : 'Idle';
+      if (rem <= 0) {
+        clearInterval(timedCountdownTimer);
+        timedCountdownTimer = null;
+      }
+    };
+    tick();
+    timedCountdownTimer = setInterval(tick, 100);
+  }
+
+  stopTimedDriveUI = (silent = false) => {
+    clearTimeout(timedSimTimer);
+    timedSimTimer = null;
+    clearInterval(timedCountdownTimer);
+    timedCountdownTimer = null;
+    testPwmStatus.textContent = 'Idle';
+    if (!silent && isConnected) {
+      socket.emit('timed_drive', { left_pwm: 0, right_pwm: 0, duration_ms: 50 });
+    } else if (!silent && isSimMode) {
+      stopDriveLocal();
+    }
+  };
+
+  document.querySelectorAll('[data-pwm-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const cfg = readFormConfig();
+      const kind = btn.dataset.pwmPreset;
+      if (kind === 'fwd') { testPwmL.value = cfg.fwdPwm; testPwmR.value = cfg.fwdPwm; }
+      else if (kind === 'rev') { testPwmL.value = -cfg.revPwm; testPwmR.value = -cfg.revPwm; }
+      else if (kind === 'left') { testPwmL.value = -cfg.leftPwm; testPwmR.value = cfg.leftPwm; }
+      else if (kind === 'right') { testPwmL.value = cfg.rightPwm; testPwmR.value = -cfg.rightPwm; }
+    });
+  });
+
+  testPwmRunBtn.addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    if (roverAutoActive) setRoverAuto(false);
+    const lPwm = clampNum(testPwmL.value, -255, 255, 0, true);
+    const rPwm = clampNum(testPwmR.value, -255, 255, 0, true);
+    const durMs = clampNum(testPwmDurMs.value, 50, 15000, 1500, true);
+    testPwmL.value = lPwm;
+    testPwmR.value = rPwm;
+    testPwmDurMs.value = durMs;
+
+    if (isConnected) {
+      socket.emit('timed_drive', { left_pwm: lPwm, right_pwm: rPwm, duration_ms: durMs });
+      startCountdown(durMs, `${lPwm}/${rPwm}`);
+      logSerial(`Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
+    } else {
+      clearTimeout(timedSimTimer);
+      roverState.rpmL = Math.round(lPwm * 1.3);
+      roverState.rpmR = Math.round(rPwm * 1.3);
+      const dirTxt = (lPwm === 0 && rPwm === 0) ? 'STOP' : `PWM ${lPwm}/${rPwm}`;
+      roverState.dir = dirTxt;
+      document.getElementById('roverStateTxt').textContent = dirTxt;
+      document.getElementById('roverVecTxt').textContent = `${dirTxt} (${durMs}ms)`;
+      startCountdown(durMs, `${lPwm}/${rPwm}`);
+      timedSimTimer = setTimeout(() => {
+        stopTimedDriveUI(true);
+        stopDriveLocal();
+      }, durMs);
+      logSerial(`Sim Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
+    }
+  });
+
+  testPwmStopBtn.addEventListener('click', () => {
+    stopTimedDriveUI(false);
+  });
+
+  // ---- Relay Pulse & Buzzer Beep ----
+  let pulseSimTimer = null;
+  document.getElementById('ctrlRelayPulseBtn').addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    const ms = clampNum(document.getElementById('cfgRelayPulseMs').value, 50, 15000, 1000, true);
+    document.getElementById('cfgRelayPulseMs').value = ms;
+    if (isConnected) {
+      socket.emit('relay_pulse', { duration_ms: ms });
+    } else {
+      clearTimeout(pulseSimTimer);
+      setRelay(true, true);
+      pulseSimTimer = setTimeout(() => setRelay(false, true), ms);
+    }
+    logSerial(`Relay pulse (pin 11): ${ms} ms`);
+  });
+
+  let beepSimTimer = null;
+  document.getElementById('ctrlBuzzerBeepBtn').addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    const ms = clampNum(document.getElementById('cfgBuzzerBeepMs').value, 30, 5000, 300, true);
+    document.getElementById('cfgBuzzerBeepMs').value = ms;
+    if (isConnected) {
+      socket.emit('buzzer_beep', { duration_ms: ms });
+    } else {
+      clearTimeout(beepSimTimer);
+      setBuzzer(true, true);
+      beepSimTimer = setTimeout(() => setBuzzer(false, true), ms);
+    }
+    logSerial(`Buzzer beep (pin 10): ${ms} ms`);
+  });
+
+  // ---- Socket sync listeners ----
+  socket.on('config_state', data => {
+    if (!data || !data.config) return;
+    uiConfig = { ...uiConfig, ...data.config };
+    writeFormConfig(uiConfig);
+    if (data.saved) {
+      setStatusBadge('saved', 'Saved to Code ✓');
+    }
+  });
+
+  socket.on('save_config_result', res => {
+    if (!res) return;
+    if (res.ok) {
+      setStatusBadge('saved', 'Saved to Code ✓');
+      const files = Array.isArray(res.saved_files) ? res.saved_files.join(', ') : 'source files';
+      hint.textContent = `Saved into ${files}. Reload/restart will keep these defaults.`;
+    } else {
+      setStatusBadge('session', 'Save Failed');
+      hint.textContent = `Save to code failed: ${res.error || 'unknown error'}`;
+    }
+  });
+
+  socket.on('timed_drive_state', st => {
+    if (!st) return;
+    if (st.active) {
+      startCountdown(Number(st.remaining_ms || 0), `${st.left_pwm}/${st.right_pwm}`);
+    } else {
+      clearInterval(timedCountdownTimer);
+      timedCountdownTimer = null;
+      testPwmStatus.textContent = 'Idle';
+    }
+  });
+
+  // ---- Modal open / close ----
+  const open = () => {
+    writeFormConfig(uiConfig);
+    modal.classList.add('show');
+    modal.setAttribute('aria-hidden', 'false');
+    openBtn.classList.add('active');
+  };
+  const close = () => {
+    modal.classList.remove('show');
+    modal.setAttribute('aria-hidden', 'true');
+    openBtn.classList.remove('active');
+  };
+
+  openBtn.addEventListener('click', open);
+  closeBtn.addEventListener('click', close);
+  modal.addEventListener('click', e => { if (e.target === modal) close(); });
+  window.addEventListener('keydown', e => { if (e.key === 'Escape' && modal.classList.contains('show')) close(); });
+
+  writeFormConfig(uiConfig);
 })();
