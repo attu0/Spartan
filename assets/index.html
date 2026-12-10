@@ -22,6 +22,7 @@
       </div>
 
       <div class="conn-group">
+        <div class="mission-pill" id="missionPill" title="IMU calibration &amp; mission readiness"><span class="ldot"></span><span id="missionTxt">IMU: Standby</span></div>
         <div class="link-pill" id="linkPill"><span class="ldot"></span><span id="linkTxt">Connecting…</span></div>
         <button class="btn-primary" id="connectBtn">Reconnect</button>
 
@@ -49,6 +50,11 @@
             <span class="brick-status"><span class="dot green" id="roverDot"></span><span id="roverStateTxt">Standby</span></span>
             <button class="btn-secondary btn-header-action" id="roverBuzzerBtn" aria-pressed="false" title="Hold to sound buzzer (Mega pin 10: b 1 / b 0)">🔊 Buzzer</button>
           </div>
+        </div>
+
+        <div class="imu-cal-banner" id="imuCalBanner" hidden>
+          <span id="imuCalBannerTxt">⏳ Calibrating IMU…</span>
+          <button type="button" class="btn-secondary imu-skip-btn" id="imuSkipCalBtn" title="Skip 3D compass spin and settle immediately" hidden>Skip</button>
         </div>
 
         <div class="viewport-box vp-rover">
@@ -119,7 +125,6 @@
           <div class="arm-header-actions">
             <span class="brick-status"><span class="dot" id="armDot"></span><span id="armStateTxt">Manual</span></span>
             <button class="btn-secondary btn-header-action" id="armRelayBtn" aria-pressed="false" title="Toggle relay (Mega pin 11: r 1 / r 0)">⚡ Relay</button>
-            <button class="btn-secondary btn-arm-auto" id="armAutoBtn" title="Toggle autonomous robotic arm scan sweep">🤖 Auto</button>
           </div>
         </div>
 
@@ -127,50 +132,94 @@
           <canvas id="armCanvas" width="420" height="225"></canvas>
         </div>
 
-        <!-- 3-DOF Open-Loop Spring-Return Direction Sliders & Joint Buttons -->
-        <div class="arm-controls-wrap">
-          <div class="ee-joy-card">
-            <div class="slider-top">
-              <span>Base</span>
-              <span class="slider-val" id="dirBaseTxt">HOLD / 0.00</span>
-            </div>
-            <div class="ee-joy-track-row">
-              <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="-1" title="Hold to rotate Base Left (-1)">◄ Left</button>
-              <div class="ee-joy-track" id="baseJoyTrack" data-axis="base" title="Drag Left/Right for Base yaw direction; releases to center">
-                <div class="ee-joy-center-mark"></div>
-                <div class="ee-joy-knob" id="baseJoyKnob"></div>
+        <!-- Segmented Toggle: Sliders, Buttons, or Auto Sweep (matches Rover tabs) -->
+        <div class="control-mode-tabs">
+          <button class="mode-tab active" id="tabArmSliders" data-arm-mode="sliders">🎚️ Sliders</button>
+          <button class="mode-tab" id="tabArmButtons" data-arm-mode="buttons">🎮 Buttons</button>
+          <button class="mode-tab" id="tabArmAuto" data-arm-mode="auto">🤖 Auto</button>
+        </div>
+
+        <div class="arm-control-stage">
+          <!-- Mode A: 3-DOF Open-Loop Spring-Return Sliders -->
+          <div class="sub-box arm-tab-box active-control" id="armSlidersContainer">
+            <div class="arm-controls-wrap">
+              <div class="ee-joy-card">
+                <div class="slider-top">
+                  <span>Base (X)</span>
+                  <span class="slider-val" id="dirBaseTxt">HOLD / 0</span>
+                </div>
+                <div class="ee-joy-track-row">
+                  <span class="ee-end-lbl">◄ -</span>
+                  <div class="ee-joy-track" id="baseJoyTrack" data-axis="base" title="Drag Left/Right for Base yaw direction; releases to center">
+                    <div class="ee-joy-center-mark"></div>
+                    <div class="ee-joy-knob" id="baseJoyKnob"></div>
+                  </div>
+                  <span class="ee-end-lbl">+ ►</span>
+                </div>
               </div>
-              <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="1" title="Hold to rotate Base Right (+1)">Right ►</button>
+
+              <div class="ee-joy-card">
+                <div class="slider-top">
+                  <span>Shoulder (Z + A)</span>
+                  <span class="slider-val" id="dirShoulderTxt">HOLD / 0</span>
+                </div>
+                <div class="ee-joy-track-row">
+                  <span class="ee-end-lbl">◄ -</span>
+                  <div class="ee-joy-track" id="shoulderJoyTrack" data-axis="shoulder" title="Drag Left/Right for Shoulder direction; releases to center">
+                    <div class="ee-joy-center-mark"></div>
+                    <div class="ee-joy-knob" id="shoulderJoyKnob"></div>
+                  </div>
+                  <span class="ee-end-lbl">+ ►</span>
+                </div>
+              </div>
+
+              <div class="ee-joy-card">
+                <div class="slider-top">
+                  <span>End Effector (Y)</span>
+                  <span class="slider-val" id="dirEeTxt">HOLD / 0</span>
+                </div>
+                <div class="ee-joy-track-row">
+                  <span class="ee-end-lbl">◄ -</span>
+                  <div class="ee-joy-track" id="eeJoyTrack" data-axis="endEffector" title="Drag Left/Right for End Effector joint direction; releases to center">
+                    <div class="ee-joy-center-mark"></div>
+                    <div class="ee-joy-knob" id="eeJoyKnob"></div>
+                  </div>
+                  <span class="ee-end-lbl">+ ►</span>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div class="ee-joy-card">
-            <div class="slider-top">
-              <span>Shoulder</span>
-              <span class="slider-val" id="dirShoulderTxt">HOLD / 0.00</span>
-            </div>
-            <div class="ee-joy-track-row">
-              <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="-1" title="Hold to move Shoulder Down (-1)">▼ Down</button>
-              <div class="ee-joy-track" id="shoulderJoyTrack" data-axis="shoulder" title="Drag Left/Right for Shoulder direction; releases to center">
-                <div class="ee-joy-center-mark"></div>
-                <div class="ee-joy-knob" id="shoulderJoyKnob"></div>
+          <!-- Mode B: Joint Momentary Hold Buttons -->
+          <div class="sub-box arm-tab-box" id="armButtonsContainer">
+            <div class="arm-btn-pad">
+              <div class="arm-btn-row">
+                <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="-1" title="Hold to rotate Base (X) Left (-1)">◄ Left</button>
+                <span class="arm-btn-lbl">Base (X)</span>
+                <button type="button" class="arm-dir-btn" data-arm-axis="base" data-arm-dir="1" title="Hold to rotate Base (X) Right (+1)">Right ►</button>
               </div>
-              <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="1" title="Hold to move Shoulder Up (+1)">Up ▲</button>
+              <div class="arm-btn-row">
+                <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="-1" title="Hold to move Shoulder (Z+A) Down (-1)">▼ Down</button>
+                <span class="arm-btn-lbl">Shoulder (Z+A)</span>
+                <button type="button" class="arm-dir-btn" data-arm-axis="shoulder" data-arm-dir="1" title="Hold to move Shoulder (Z+A) Up (+1)">Up ▲</button>
+              </div>
+              <div class="arm-btn-row">
+                <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="-1" title="Hold to move End Effector (Y) Down (-1)">▼ Down</button>
+                <span class="arm-btn-lbl">End Eff (Y)</span>
+                <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="1" title="Hold to move End Effector (Y) Up (+1)">Up ▲</button>
+              </div>
+              <button type="button" class="arm-stop-btn" id="armStopBtn" title="Stop all robotic arm joints">■ Stop Arm</button>
             </div>
           </div>
 
-          <div class="ee-joy-card">
-            <div class="slider-top">
-              <span>End Effector</span>
-              <span class="slider-val" id="dirEeTxt">HOLD / 0.00</span>
-            </div>
-            <div class="ee-joy-track-row">
-              <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="-1" title="Hold to move End Effector Down (-1)">▼ Down</button>
-              <div class="ee-joy-track" id="eeJoyTrack" data-axis="endEffector" title="Drag Left/Right for End Effector joint direction; releases to center">
-                <div class="ee-joy-center-mark"></div>
-                <div class="ee-joy-knob" id="eeJoyKnob"></div>
+          <!-- Mode C: Autonomous Sweep -->
+          <div class="sub-box arm-tab-box" id="armAutoContainer">
+            <div class="auto-panel-layout">
+              <div class="auto-status-row">
+                <span class="auto-badge" id="armAutoBadge">AUTO: OFF</span>
+                <span class="auto-phase-txt" id="armAutoPhase">Ready for autonomous sweep</span>
               </div>
-              <button type="button" class="arm-dir-btn" data-arm-axis="endEffector" data-arm-dir="1" title="Hold to move End Effector Up (+1)">Up ▲</button>
+              <button class="btn-auto-toggle" id="armAutoBtn">🤖 Start Auto Sweep</button>
             </div>
           </div>
         </div>
@@ -513,10 +562,10 @@
             </label>
           </div>
           <div class="ctrl-row">
-            <label for="cfgArmStepDelayUs">Arm Step Delay (µs, lower = faster)</label>
+            <label for="cfgArmSpeedSps">Arm Stepper Speed (steps/sec)</label>
             <div class="ctrl-range-wrap">
-              <input type="range" id="cfgArmStepDelayUs" min="600" max="4000" step="50" />
-              <span class="ctrl-val" id="cfgArmStepDelayUsVal">1500 µs</span>
+              <input type="range" id="cfgArmSpeedSps" min="10" max="200" step="5" />
+              <span class="ctrl-val" id="cfgArmSpeedSpsVal">50 sps</span>
             </div>
           </div>
         </div>

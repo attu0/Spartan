@@ -66,7 +66,7 @@ REV_PWM = 100
 LEFT_PWM = 70
 RIGHT_PWM = 70
 ARM_DEADBAND = 0.15
-ARM_STEP_DELAY_US = 1500
+ARM_SPEED_SPS = 50
 PATROL_SPEED = 0.60
 PATROL_FWD_S = 2.5
 PATROL_TURN_S = 1.2
@@ -85,7 +85,7 @@ DEFAULT_CONFIG = {
     "rightPwm": RIGHT_PWM,
     "joyDeadzone": 0.15,
     "armDeadband": ARM_DEADBAND,
-    "armStepDelayUs": ARM_STEP_DELAY_US,
+    "armSpeedSps": ARM_SPEED_SPS,
     "watchdogS": WATCHDOG_S,
     "patrolSpeed": PATROL_SPEED,
     "patrolFwdS": PATROL_FWD_S,
@@ -106,7 +106,9 @@ state = {
     "linear": 0.0,        # -1..1, + forward
     "angular": 0.0,       # -1..1, + left
     "last_cmd": 0.0,
-    "arm_dir": [0, 0, 0], # open-loop direction (-1, 0, 1): base, shoulder, end_effector
+    "arm_dir": [0, 0, 0], # open-loop direction (-1, 0, 1): base (X), shoulder (Z+A), end_effector (Y)
+    "arm_mcu_sent": [0, 0, 0],
+    "arm_mcu_ts": 0.0,
     "last_arm_cmd": 0.0,
     "rover_auto": False,
     "arm_auto": False,
@@ -156,6 +158,14 @@ def _build_arm_auto_steps():
 IMU_STALE_S = 2.0         # IMU is ~16 Hz, so 2 s of silence means it is gone
 IMU_MIN_PUSH_S = 0.045    # push immediately on arrival (capped at ~22 Hz)
 GPS_STALE_S = 3.0         # GPS is 1 Hz
+IMU_PHASE_NAMES = {
+    0: "boot",
+    1: "gyro_cal",
+    2: "mag_cal",
+    3: "settling",
+    4: "ready",
+    5: "fault",
+}
 imu = {"yaw": 0.0, "roll": 0.0, "pitch": 0.0, "ts": 0.0, "last_push": 0.0}
 imu_diag = {
     "mpu_ok": False,
@@ -163,6 +173,9 @@ imu_diag = {
     "recoveries": 0,
     "mag_radius": 0.0,
     "calibrating": False,
+    "phase": "boot",
+    "cal_rem_ms": 0,
+    "mission_ready": False,
     "ts": 0.0,
 }
 gps = {"lat": 0.0, "lon": 0.0, "sats": 0, "valid": False, "chars": 0, "ts": 0.0}
@@ -339,26 +352,38 @@ def stop_motors():
     drive_rover_pwm(0, 0)
 
 
+ARM_KEEPALIVE_S = 0.8
+
+
 def stop_arm():
     state["arm_dir"] = [0, 0, 0]
-    mcu("stop_joint_base")
+    state["arm_mcu_sent"] = [0, 0, 0]
+    state["arm_mcu_ts"] = 0.0
+    mcu("stop_motor_x")
     mcu("stop_joint_za")
-    mcu("set_end_effector_dir", 0)
+    mcu("stop_motor_y")
 
 
 def _apply_arm_dirs(dir_b, dir_s, dir_e):
-    """Send open-loop arm joint directions (-1, 0, 1) to the MCU."""
-    if dir_b != 0:
-        mcu("set_joint_base", dir_b)
-    else:
-        mcu("stop_joint_base")
+    """Send open-loop arm joint directions (-1, 0, 1) to the MCU only on change or keepalive."""
+    now = time.monotonic()
+    prev = state["arm_mcu_sent"]
+    need_keepalive = (dir_b != 0 or dir_s != 0 or dir_e != 0) and (now - state["arm_mcu_ts"] >= ARM_KEEPALIVE_S)
 
-    if dir_s != 0:
-        mcu("set_joint_za", dir_s)
-    else:
-        mcu("stop_joint_za")
+    send_b = (dir_b != prev[0]) or (need_keepalive and dir_b != 0)
+    send_s = (dir_s != prev[1]) or (need_keepalive and dir_s != 0)
+    send_e = (dir_e != prev[2]) or (need_keepalive and dir_e != 0)
 
-    mcu("set_end_effector_dir", dir_e)
+    state["arm_mcu_sent"] = [dir_b, dir_s, dir_e]
+    if send_b or send_s or send_e:
+        state["arm_mcu_ts"] = now
+
+    if send_b:
+        mcu("set_motor_x", dir_b) if dir_b != 0 else mcu("stop_motor_x")
+    if send_s:
+        mcu("set_joint_za", dir_s) if dir_s != 0 else mcu("stop_joint_za")
+    if send_e:
+        mcu("set_motor_y", dir_e) if dir_e != 0 else mcu("stop_motor_y")
 
 
 def _send_ui_safe(event, payload):
@@ -413,7 +438,7 @@ def _validate_and_clamp_config(data, base=None):
         "rightPwm": _clamp_num(src.get("rightPwm"), 0, 255, cur["rightPwm"], as_int=True),
         "joyDeadzone": _clamp_num(src.get("joyDeadzone"), 0.05, 0.4, cur["joyDeadzone"]),
         "armDeadband": _clamp_num(src.get("armDeadband"), 0.05, 0.4, cur["armDeadband"]),
-        "armStepDelayUs": _clamp_num(src.get("armStepDelayUs"), 600, 4000, cur["armStepDelayUs"], as_int=True),
+        "armSpeedSps": _clamp_num(src.get("armSpeedSps"), 10, 200, cur["armSpeedSps"], as_int=True),
         "watchdogS": _clamp_num(src.get("watchdogS"), 0.2, 3.0, cur["watchdogS"]),
         "patrolSpeed": _clamp_num(src.get("patrolSpeed"), 0.1, 1.0, cur["patrolSpeed"]),
         "patrolFwdS": _clamp_num(src.get("patrolFwdS"), 0.5, 10.0, cur["patrolFwdS"]),
@@ -468,7 +493,7 @@ def _persist_config_to_code(cfg, root_dir=None):
             (r"^LEFT_PWM\s*=.*$", f"LEFT_PWM = {cfg['leftPwm']}"),
             (r"^RIGHT_PWM\s*=.*$", f"RIGHT_PWM = {cfg['rightPwm']}"),
             (r"^ARM_DEADBAND\s*=.*$", f"ARM_DEADBAND = {cfg['armDeadband']:.2f}"),
-            (r"^ARM_STEP_DELAY_US\s*=.*$", f"ARM_STEP_DELAY_US = {cfg['armStepDelayUs']}"),
+            (r"^ARM_SPEED_SPS\s*=.*$", f"ARM_SPEED_SPS = {cfg['armSpeedSps']}"),
             (r"^PATROL_SPEED\s*=.*$", f"PATROL_SPEED = {cfg['patrolSpeed']:.2f}"),
             (r"^PATROL_FWD_S\s*=.*$", f"PATROL_FWD_S = {cfg['patrolFwdS']:.2f}"),
             (r"^PATROL_TURN_S\s*=.*$", f"PATROL_TURN_S = {cfg['patrolTurnS']:.2f}"),
@@ -514,8 +539,8 @@ def _persist_config_to_code(cfg, root_dir=None):
     if os.path.isfile(ino_path):
         with open(ino_path, "r", encoding="utf-8") as f:
             ino_txt = f.read()
-        ino_pat = r"(unsigned\s+long\s+stepDelayUs\s*=\s*)\d+(;\s*//\s*\[CONTROL_PANEL_STEP_DELAY_US\])"
-        ino_new, count = re.subn(ino_pat, rf"\g<1>{cfg['armStepDelayUs']}\g<2>", ino_txt, count=1)
+        ino_pat = r"(float\s+armSpeedDefaultSps\s*=\s*)[0-9.]+(f;\s*//\s*\[CONTROL_PANEL_ARM_SPEED_SPS\])"
+        ino_new, count = re.subn(ino_pat, rf"\g<1>{cfg['armSpeedSps']}.0\g<2>", ino_txt, count=1)
         if count == 1:
             _atomic_write(ino_path, ino_new)
             saved.append("sketch/sketch.ino")
@@ -590,6 +615,14 @@ def on_arm_dir(sid, data):
 
 def on_rover_auto(sid, data):
     enabled = bool((data or {}).get("enabled", False))
+    if enabled and not bool((data or {}).get("force", False)):
+        with sensor_lock:
+            diag_seen = imu_diag["ts"] > 0
+            ready = imu_diag["mission_ready"]
+        if diag_seen and not ready:
+            _send_ui_safe("rover_auto_state", {"active": False, "phase": "Waiting for IMU calibration…"})
+            log("Mission locked: waiting for IMU calibration to complete")
+            return
     with lock:
         was_timed = state["timed_drive_active"]
         if was_timed:
@@ -769,13 +802,13 @@ def on_buzzer(sid, data):
 def _apply_runtime_config(new_cfg):
     """Apply validated config for the current session and return (cfg_copy, step_delay_changed)."""
     with lock:
-        prev_delay = config["armStepDelayUs"]
+        prev_speed = config["armSpeedSps"]
         config.update(new_cfg)
         snapshot = dict(config)
         if state["linear"] or state["angular"]:
             apply_drive()
-    if snapshot["armStepDelayUs"] != prev_delay:
-        mcu("set_arm_step_delay", snapshot["armStepDelayUs"])
+    if snapshot["armSpeedSps"] != prev_speed:
+        mcu("set_arm_speed", snapshot["armSpeedSps"])
     return snapshot
 
 
@@ -786,7 +819,7 @@ def on_update_config(sid, data):
     log(
         f"Config applied (session): pwm=[F:{snapshot['fwdPwm']} R:{snapshot['revPwm']} "
         f"L:{snapshot['leftPwm']} R:{snapshot['rightPwm']}], "
-        f"watchdog={snapshot['watchdogS']}s, stepDelay={snapshot['armStepDelayUs']}us"
+        f"watchdog={snapshot['watchdogS']}s, armSpeed={snapshot['armSpeedSps']}sps"
     )
 
 
@@ -893,6 +926,11 @@ def on_start_mag_cal(sid, data):
     log(f"IMU: magnetometer 3D calibration started ({ms // 1000} s) — rotate rover slowly")
 
 
+def on_skip_mag_cal(sid, data):
+    mcu("skip_mag_cal")
+    log("IMU: compass calibration skipped — settling heading")
+
+
 def on_reset_imu_ref(sid, data):
     mcu("reset_ref")
     log("IMU: reference heading zeroed")
@@ -905,7 +943,7 @@ for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_di
                  ("timed_drive", on_timed_drive), ("relay_pulse", on_relay_pulse),
                  ("buzzer_beep", on_buzzer_beep),
                  ("recalibrate_imu", on_recalibrate_imu), ("start_mag_cal", on_start_mag_cal),
-                 ("reset_imu_ref", on_reset_imu_ref),
+                 ("skip_mag_cal", on_skip_mag_cal), ("reset_imu_ref", on_reset_imu_ref),
                  ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 
@@ -1073,19 +1111,28 @@ def on_att(yaw, roll, pitch):
         _send_ui_safe("imu", read_imu())
 
 
-def on_imu_diag(mpu_ok, mag_addr, recoveries, mag_radius, calibrating):
-    """sketch: Bridge.notify("imu_diag", mpuOK, magAddr, recoveries, magRadius, calibrating)  (1 Hz)"""
+def on_imu_diag(mpu_ok, mag_addr, recoveries, mag_radius, phase=0, cal_rem_ms=0, mission_ready=0):
+    """sketch: Bridge.notify("imu_diag", mpuOK, magAddr, recoveries, magRadius, phase, calRemainingMs, missionReady)"""
     addr_int = int(mag_addr)
     addr_str = f"0x{addr_int:02X}" if addr_int > 0 else "none"
+    phase_str = IMU_PHASE_NAMES.get(int(phase), "boot")
+    ready_bool = bool(int(mission_ready))
     with sensor_lock:
+        was_ready = imu_diag["mission_ready"]
         imu_diag.update(
             mpu_ok=bool(int(mpu_ok)),
             mag_addr=addr_str,
             recoveries=int(recoveries),
             mag_radius=round(float(mag_radius), 1),
-            calibrating=bool(int(calibrating)),
+            calibrating=(phase_str in ("gyro_cal", "mag_cal")),
+            phase=phase_str,
+            cal_rem_ms=max(0, int(cal_rem_ms)),
+            mission_ready=ready_bool,
             ts=time.time(),
         )
+    if ready_bool and not was_ready:
+        log("IMU calibration done — Ready to start mission!")
+    _send_ui_safe("imu", read_imu())
 
 
 def on_mag_cal_done(ox, oy, oz, sx, sy, sz, radius):
@@ -1139,6 +1186,9 @@ def read_imu():
         "recoveries": d["recoveries"],
         "mag_radius": d["mag_radius"],
         "calibrating": d["calibrating"],
+        "phase": d["phase"],
+        "cal_rem_ms": d["cal_rem_ms"],
+        "mission_ready": d["mission_ready"],
     }
 
 

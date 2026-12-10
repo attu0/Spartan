@@ -11,22 +11,22 @@ constexpr uint8_t MPU_ADDR = 0x68;
 constexpr float BETA_RUN     = 0.05f;   // higher = trusts compass/accel more, lower = smoother
 constexpr float BETA_START   = 1.0f;    // fast convergence at startup / after cal
 constexpr int   YAW_SIGN     = 1;       // set to -1 if the needle turns the wrong way
-constexpr uint32_t BOOT_CAL_MS = 0;     // 0 = skip 15 s 3D spin on boot; use on-demand cal
+constexpr uint32_t BOOT_CAL_MS = 15000; // automatic 15 s 3D compass calibration at startup
+constexpr uint32_t SETTLE_MS = 2000;    // Madgwick fast-converge settle window after mag cal
 constexpr uint32_t REF_MS    = 1000;    // time spent averaging the starting heading
 constexpr float MAX_RATE_DPS = 360.0f;  // slew limit on reported yaw
 constexpr float DIP_TOL      = 0.15f;   // allowed change in mag/gravity angle (cosine)
-constexpr float GZ_DEADBAND  = 0.003f;  // rad/s
+constexpr float GZ_DEADBAND  = 0.008f;  // rad/s (~0.46 deg/s) stationary yaw deadband
+constexpr float ZUPT_GYRO_RAD = 0.014f; // rad/s (~0.8 deg/s) all-axes stationary threshold
+constexpr uint32_t ZUPT_HOLD_MS = 200;  // ms at rest before engaging stationary bias trim
+constexpr float YAW_REST_HYST_DEG = 0.15f; // ignore sub-0.15 deg jitter while stationary
 constexpr float MAG_DECLINATION_DEG = 0.0f;
 constexpr float RAD2DEG      = 57.29578f;
 constexpr float D2R          = 0.0174533f;
-constexpr uint32_t FUSION_INTERVAL_US = 5000UL;   // ~200 Hz non-blocking fusion
-constexpr uint32_t ATT_NOTIFY_MS      = 50UL;     // ~20 Hz push to Python
-constexpr uint32_t DIAG_NOTIFY_MS     = 1000UL;   // 1 Hz diagnostics push
-
-// Saved magnetometer calibration defaults (update after running 15s Mag Cal on chassis)
-constexpr float MAG_OFF_SAVED[3]   = { 0.0f, 0.0f, 0.0f };
-constexpr float MAG_SCALE_SAVED[3] = { 1.0f, 1.0f, 1.0f };
-constexpr float MAG_RADIUS_SAVED   = 0.0f;
+constexpr uint32_t FUSION_INTERVAL_US  = 5000UL;   // ~200 Hz non-blocking fusion
+constexpr uint32_t ATT_NOTIFY_MS       = 50UL;     // ~20 Hz push to Python
+constexpr uint32_t DIAG_NOTIFY_CAL_MS  = 250UL;    // 4 Hz countdown during calibration
+constexpr uint32_t DIAG_NOTIFY_IDLE_MS = 1000UL;   // 1 Hz diagnostics once ready
 
 // HW-290 compass axes are rotated relative to the MPU6050 axes
 #define MAG_MAP(rx, ry, rz, X, Y, Z) { (X) = (ry); (Y) = (rx); (Z) = -(rz); }
@@ -41,9 +41,10 @@ float pitchDeg = 0.0f;
 float gxBias = 0.0f, gyBias = 0.0f, gzBias = 0.0f;
 float magMin[3] = { 1e9f, 1e9f, 1e9f };
 float magMax[3] = { -1e9f, -1e9f, -1e9f };
-float magOff[3] = { MAG_OFF_SAVED[0], MAG_OFF_SAVED[1], MAG_OFF_SAVED[2] };
-float magScale[3] = { MAG_SCALE_SAVED[0], MAG_SCALE_SAVED[1], MAG_SCALE_SAVED[2] };
-float magRadius = MAG_RADIUS_SAVED;
+float magOff[3] = { 0.0f, 0.0f, 0.0f };
+float magScale[3] = { 1.0f, 1.0f, 1.0f };
+float magRadius = 0.0f;
+bool magCalibrated = false;
 float lastMag[3] = { 0.0f, 0.0f, 0.0f };
 bool haveLastMag = false;
 int magRejects = 0, mpuFails = 0;
@@ -56,7 +57,9 @@ unsigned long betaUntil = 0;
 unsigned long calUntilMs = 0;
 unsigned long lastAttSendMs = 0;
 unsigned long lastDiagSendMs = 0;
+unsigned long stationarySinceMs = 0;
 bool wasCalibrating = false;
+bool prevMissionReady = false;
 
 // Reference-heading state (for reset_ref / get_status compatibility)
 bool refLocked = false;
@@ -255,7 +258,7 @@ void madgwick(float gx, float gy, float gz, float ax, float ay, float az,
       qDot3 -= beta * s2 / sn; qDot4 -= beta * s3 / sn;
     }
   } else if (an > 0.0f) {
-    // 6-DOF accel+gyro fallback when mag is rejected or absent
+    // 6-DOF accel+gyro fallback when mag is uncalibrated, rejected, or absent
     ax /= an; ay /= an; az /= an;
     float _2q0 = 2.0f * q0, _2q1 = 2.0f * q1, _2q2 = 2.0f * q2, _2q3 = 2.0f * q3;
     float _4q0 = 4.0f * q0, _4q1 = 4.0f * q1, _4q2 = 4.0f * q2;
@@ -291,45 +294,89 @@ void measureGyroBias() {
     }
     delay(4);
   }
+  mpuOK = (n > 0);
   if (n > 0) {
     gxBias = sx / n; gyBias = sy / n; gzBias = sz / n;
   }
 }
 
+ImuDiag buildDiag(unsigned long nowMs, bool calibrating) {
+  ImuDiag d{};
+  d.mpuOK = mpuOK;
+  d.magAddr = magAddr;
+  d.recoveries = recoveries;
+  d.magRadius = magRadius;
+  d.refLocked = refLocked;
+  d.refYaw = refYaw;
+  d.calibrating = calibrating;
+  d.missionReady = mpuOK && !calibrating && refLocked;
+
+  if (!mpuOK) {
+    d.phase = IMU_PHASE_FAULT;
+    d.calRemainingMs = 0;
+  } else if (calibrating) {
+    d.phase = IMU_PHASE_MAG_CAL;
+    long rem = static_cast<long>(calUntilMs - nowMs);
+    d.calRemainingMs = (rem > 0) ? static_cast<uint16_t>(rem) : 0;
+  } else if (!refLocked) {
+    d.phase = IMU_PHASE_SETTLING;
+    unsigned long lockEnd = refStart + REF_MS;
+    long rem = (refStart != 0xFFFFFFFFUL) ? static_cast<long>(lockEnd - nowMs) : static_cast<long>(SETTLE_MS + REF_MS);
+    d.calRemainingMs = (rem > 0) ? static_cast<uint16_t>(rem) : 0;
+  } else {
+    d.phase = IMU_PHASE_READY;
+    d.calRemainingMs = 0;
+  }
+  return d;
+}
+
 }  // namespace
 
-void imuBegin(ImuLogFn logFn) {
+void imuBegin(ImuLogFn logFn, ImuDiagFn diagFn) {
   Wire.begin();
   Wire.setClock(100000);                      // slower I2C is more robust over jumper wires
   initSensors();
 
-  if (logFn) logFn("IMU: measuring gyro bias (~2 s, keep rover still)...");
+  if (diagFn) {
+    ImuDiag gyroDiag{};
+    gyroDiag.mpuOK = present(MPU_ADDR);
+    gyroDiag.magAddr = magAddr;
+    gyroDiag.phase = IMU_PHASE_GYRO_CAL;
+    gyroDiag.calRemainingMs = 2000;
+    gyroDiag.calibrating = true;
+    gyroDiag.missionReady = false;
+    diagFn(gyroDiag);
+  }
+
+  if (logFn) logFn("IMU: calibrating gyro bias (~2 s, keep rover still)...");
   measureGyroBias();
 
-  unsigned long nowMs = millis();
-  if (BOOT_CAL_MS > 0) {
-    calUntilMs = nowMs + BOOT_CAL_MS;
-    wasCalibrating = true;
-    betaUntil = nowMs + 3000;
+  if (BOOT_CAL_MS > 0 && magAddr != 0) {
+    imuStartMagCal(BOOT_CAL_MS);
+    if (logFn) logFn("IMU: auto 3D compass calibration started (15 s)...");
   } else {
+    unsigned long nowMs = millis();
     calUntilMs = 0;
     wasCalibrating = false;
-    betaUntil = nowMs + 2000;
+    magCalibrated = false;
+    betaUntil = nowMs + SETTLE_MS;
     refStart = betaUntil;
+    if (logFn) logFn("IMU: settling heading reference...");
   }
   lastUs = micros();
-
-  if (logFn) {
-    char msg[96];
-    imuGetStatus(msg, sizeof(msg));
-    logFn(msg);
-  }
+  prevMissionReady = false;
 }
 
 void imuRecalibrateGyro() {
   initSensors();
   measureGyroBias();
-  betaUntil = millis() + 2000;
+  unsigned long nowMs = millis();
+  refLocked = false;
+  sinSum = 0.0f; cosSum = 0.0f; dipSum = 0.0f;
+  refN = 0; dipN = 0;
+  betaUntil = nowMs + SETTLE_MS;
+  refStart = betaUntil;
+  prevMissionReady = false;
 }
 
 void imuStartMagCal(uint32_t durationMs) {
@@ -339,6 +386,8 @@ void imuStartMagCal(uint32_t durationMs) {
     magMin[i] = 1e9f;
     magMax[i] = -1e9f;
   }
+  magRadius = 0.0f;
+  magCalibrated = false;
   haveLastMag = false;
   magRejects = 0;
   refLocked = false;
@@ -348,6 +397,20 @@ void imuStartMagCal(uint32_t durationMs) {
   calUntilMs = millis() + durationMs;
   wasCalibrating = true;
   betaUntil = calUntilMs;
+  prevMissionReady = false;
+}
+
+void imuSkipMagCal() {
+  unsigned long nowMs = millis();
+  calUntilMs = 0;
+  wasCalibrating = false;
+  magCalibrated = (magRadius > 50.0f);
+  refLocked = false;
+  sinSum = 0.0f; cosSum = 0.0f; dipSum = 0.0f;
+  refN = 0; dipN = 0;
+  betaUntil = nowMs + SETTLE_MS;
+  refStart = betaUntil;
+  prevMissionReady = false;
 }
 
 float imuGetYaw() {
@@ -362,7 +425,7 @@ float imuResetRef() {
 void imuGetStatus(char* buf, size_t len) {
   if (!buf || len == 0) return;
   if (refLocked) {
-    snprintf(buf, len, "mpu=%s mag=0x%X recoveries=%u radius=%.0f ref=%.1f",
+    snprintf(buf, len, "mpu=%s mag=0x%X recoveries=%u radius=%.0f ref=%.1f READY",
              mpuOK ? "ok" : "FAIL", magAddr, recoveries, magRadius, refYaw);
   } else {
     snprintf(buf, len, "mpu=%s mag=0x%X recoveries=%u radius=%.0f ref=settling",
@@ -390,51 +453,74 @@ void imuTask(ImuAttitude* attOut, bool* attReady,
   unsigned long nowMs = millis();
   unsigned long nowUs = micros();
   bool calibrating = (calUntilMs > 0) && (static_cast<long>(calUntilMs - nowMs) > 0);
+  uint32_t diagPeriod = (calibrating || !refLocked) ? DIAG_NOTIFY_CAL_MS : DIAG_NOTIFY_IDLE_MS;
 
-  if (nowMs - lastDiagSendMs >= DIAG_NOTIFY_MS) {
-    lastDiagSendMs = nowMs;
-    if (diagOut && diagReady) {
-      diagOut->mpuOK = mpuOK;
-      diagOut->magAddr = magAddr;
-      diagOut->recoveries = recoveries;
-      diagOut->magRadius = magRadius;
-      diagOut->refLocked = refLocked;
-      diagOut->refYaw = refYaw;
-      diagOut->calibrating = calibrating;
+  if (nowUs - lastUs < FUSION_INTERVAL_US) {
+    if (nowMs - lastDiagSendMs >= diagPeriod && diagOut && diagReady) {
+      lastDiagSendMs = nowMs;
+      *diagOut = buildDiag(nowMs, calibrating);
       *diagReady = true;
     }
+    return;
   }
-
-  if (nowUs - lastUs < FUSION_INTERVAL_US) return;
   float dt = (nowUs - lastUs) / 1e6f;
   lastUs = nowUs;
   if (dt <= 0.0f || dt > 0.1f) dt = 0.005f;
 
-  float ax = 0.0f, ay = 0.0f, az = 0.0f, gx = 0.0f, gy = 0.0f, gz = 0.0f;
-  mpuOK = readMPU(ax, ay, az, gx, gy, gz);
+  float ax = 0.0f, ay = 0.0f, az = 0.0f, rawGx = 0.0f, rawGy = 0.0f, rawGz = 0.0f;
+  mpuOK = readMPU(ax, ay, az, rawGx, rawGy, rawGz);
   if (!mpuOK) {
     if (++mpuFails >= 50) {
       initSensors();
       recoveries++;
       mpuFails = 0;
     }
+    if (nowMs - lastDiagSendMs >= DIAG_NOTIFY_CAL_MS && diagOut && diagReady) {
+      lastDiagSendMs = nowMs;
+      *diagOut = buildDiag(nowMs, calibrating);
+      *diagReady = true;
+    }
     return;
   }
   mpuFails = 0;
 
-  gx = (gx - gxBias) * D2R;
-  gy = (gy - gyBias) * D2R;
-  gz = (gz - gzBias) * D2R;
-  if (fabsf(gz) < GZ_DEADBAND) gz = 0.0f;    // kill residual drift when still
+  float gx = (rawGx - gxBias) * D2R;
+  float gy = (rawGy - gyBias) * D2R;
+  float gz = (rawGz - gzBias) * D2R;
+  if (fabsf(gz) < GZ_DEADBAND) gz = 0.0f;
 
-  // ignore accel while the board is being shaken
+  // Accel norm & shake gate
   float an = sqrtf(ax * ax + ay * ay + az * az);
   bool accelOK = fabsf(an - 1.0f) <= 0.3f;
+
+  // 3-axis stationary ZUPT: eliminate resting gyro drift & adapt bias slowly
+  bool restNow = (fabsf(gx) < ZUPT_GYRO_RAD) &&
+                 (fabsf(gy) < ZUPT_GYRO_RAD) &&
+                 (fabsf(gz) < ZUPT_GYRO_RAD) &&
+                 (fabsf(an - 1.0f) < 0.06f);
+  bool stationary = false;
+  if (restNow) {
+    if (stationarySinceMs == 0) stationarySinceMs = nowMs;
+    if (nowMs - stationarySinceMs >= ZUPT_HOLD_MS) {
+      stationary = true;
+      gx = 0.0f; gy = 0.0f; gz = 0.0f;
+      if (refLocked) {
+        // Slowly track thermal gyro bias drift while stationary
+        gxBias += 0.002f * (rawGx - gxBias);
+        gyBias += 0.002f * (rawGy - gyBias);
+        gzBias += 0.002f * (rawGz - gzBias);
+      }
+    }
+  } else {
+    stationarySinceMs = 0;
+  }
+
   if (!accelOK) { ax = 0.0f; ay = 0.0f; az = 0.0f; }
 
   if (wasCalibrating && !calibrating) {
     calUntilMs = 0;
-    betaUntil = nowMs + 2000;
+    magCalibrated = (magRadius > 50.0f);
+    betaUntil = nowMs + SETTLE_MS;
     refStart = betaUntil;                     // start averaging heading after convergence
     if (calDoneOut) *calDoneOut = true;
   }
@@ -445,23 +531,26 @@ void imuTask(ImuAttitude* attOut, bool* attReady,
   bool magOK = false;
   if (readMagRaw(mx, my, mz)) {
     applyCal(mx, my, mz, calibrating);
-    float mn = sqrtf(mx * mx + my * my + mz * mz);
-    magOK = (mn > 0.0f);
-    if (!calibrating && magRadius > 0.0f && (mn < 0.5f * magRadius || mn > 1.5f * magRadius)) {
-      magOK = false;                          // magnitude disturbance
-    }
-    // dip check: angle between mag and gravity must stay near the reference
-    if (magOK && accelOK && mn > 0.0f) {
-      float dip = (ax * mx + ay * my + az * mz) / (an * mn);
-      if (refLocked) {
-        if (fabsf(dip - dipRef) > DIP_TOL) magOK = false;
-      } else if (!calibrating && nowMs >= refStart) {
-        dipSum += dip;
-        dipN++;
+    // Only fuse magnetometer once calibrated (or during calibration); uncalibrated mag causes yaw drift!
+    if (calibrating || magCalibrated) {
+      float mn = sqrtf(mx * mx + my * my + mz * mz);
+      magOK = (mn > 0.0f);
+      if (!calibrating && magRadius > 0.0f && (mn < 0.5f * magRadius || mn > 1.5f * magRadius)) {
+        magOK = false;                        // magnitude disturbance
+      }
+      // dip check: angle between mag and gravity must stay near the reference
+      if (magOK && accelOK && mn > 0.0f) {
+        float dip = (ax * mx + ay * my + az * mz) / (an * mn);
+        if (refLocked) {
+          if (fabsf(dip - dipRef) > DIP_TOL) magOK = false;
+        } else if (!calibrating && nowMs >= refStart) {
+          dipSum += dip;
+          dipN++;
+        }
       }
     }
   }
-  if (!magOK) { mx = 0.0f; my = 0.0f; mz = 0.0f; }  // gyro keeps going
+  if (!magOK) { mx = 0.0f; my = 0.0f; mz = 0.0f; }  // clean 6-DOF gyro+accel fallback
 
   madgwick(gx, gy, gz, ax, ay, az, mx, my, mz, dt, beta);
 
@@ -470,12 +559,14 @@ void imuTask(ImuAttitude* attOut, bool* attReady,
   float y = YAW_SIGN * atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3)) * RAD2DEG;
   if (isfinite(y)) absYaw = wrap360(y + MAG_DECLINATION_DEG);
 
-  // Slew-limited North-referenced yaw [0, 360) for GPS+map fusion
+  // Slew-limited North-referenced yaw [0, 360) with stationary jitter hysteresis
   float absDelta = wrap180(absYaw - absYawReported);
-  float maxStep = MAX_RATE_DPS * dt;
-  if (absDelta >  maxStep) absDelta =  maxStep;
-  if (absDelta < -maxStep) absDelta = -maxStep;
-  absYawReported = wrap360(absYawReported + absDelta);
+  if (!(stationary && refLocked && fabsf(absDelta) < YAW_REST_HYST_DEG)) {
+    float maxStep = MAX_RATE_DPS * dt;
+    if (absDelta >  maxStep) absDelta =  maxStep;
+    if (absDelta < -maxStep) absDelta = -maxStep;
+    absYawReported = wrap360(absYawReported + absDelta);
+  }
 
   float rRad = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2));
   float sinP = 2.0f * (q0 * q2 - q3 * q1);
@@ -508,6 +599,16 @@ void imuTask(ImuAttitude* attOut, bool* attReady,
 
   if (refLocked) {
     yawRelDeg = wrap180(absYawReported - refYaw);
+  }
+
+  ImuDiag curDiag = buildDiag(nowMs, calibrating);
+  bool readyEdge = (curDiag.missionReady != prevMissionReady);
+  prevMissionReady = curDiag.missionReady;
+
+  if ((readyEdge || (nowMs - lastDiagSendMs >= diagPeriod)) && diagOut && diagReady) {
+    lastDiagSendMs = nowMs;
+    *diagOut = curDiag;
+    *diagReady = true;
   }
 
   if (nowMs - lastAttSendMs >= ATT_NOTIFY_MS && attOut && attReady) {

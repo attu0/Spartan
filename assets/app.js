@@ -7,7 +7,7 @@
       rightPwm: 70,
       joyDeadzone: 0.15,
       armDeadband: 0.15,
-      armStepDelayUs: 1500,
+      armSpeedSps: 50,
       watchdogS: 0.5,
       patrolSpeed: 0.6,
       patrolFwdS: 2.5,
@@ -304,11 +304,17 @@
       const btn = document.getElementById('roverAutoBtn');
       const badge = document.getElementById('roverAutoBadge');
       const phase = document.getElementById('roverAutoPhase');
+      const waitingImu = isConnected && !isSimMode && window.__imuMissionState && !window.__imuMissionState.ready;
       btn.classList.toggle('active', active);
-      btn.textContent = active ? '⏹ Stop Auto Patrol' : '🤖 Start Auto Patrol';
+      btn.disabled = waitingImu && !active;
+      if (waitingImu && !active) {
+        btn.textContent = '⏳ Waiting for IMU Calibration…';
+      } else {
+        btn.textContent = active ? '⏹ Stop Auto Patrol' : '🤖 Start Mission (Auto)';
+      }
       badge.classList.toggle('active', active);
       badge.textContent = active ? 'AUTO: ON' : 'AUTO: OFF';
-      phase.textContent = phaseText || (active ? 'Autonomous patrol running' : 'Ready for autonomous patrol');
+      phase.textContent = phaseText || (active ? 'Autonomous patrol running' : (waitingImu ? 'Mission locked until IMU calibration finishes' : 'Ready to start mission'));
       tabAuto.classList.toggle('auto-running', active);
     }
 
@@ -553,7 +559,31 @@
     window.addEventListener('pointerup', resetJoystick);
     window.addEventListener('pointercancel', resetJoystick);
 
-    // ==================== PANEL 2: ROBOTIC ARM (3-DOF SPRING-RETURN SLIDERS & AUTO SWEEP) ====================
+    // ==================== PANEL 2: ROBOTIC ARM (SLIDERS, BUTTONS & AUTO TABS) ====================
+    const tabArmSliders = document.getElementById('tabArmSliders');
+    const tabArmButtons = document.getElementById('tabArmButtons');
+    const tabArmAuto = document.getElementById('tabArmAuto');
+    const armSlidersContainer = document.getElementById('armSlidersContainer');
+    const armButtonsContainer = document.getElementById('armButtonsContainer');
+    const armAutoContainer = document.getElementById('armAutoContainer');
+
+    const ARM_MODE_TABS = [
+      { tab: tabArmSliders, box: armSlidersContainer, manual: true },
+      { tab: tabArmButtons, box: armButtonsContainer, manual: true },
+      { tab: tabArmAuto,    box: armAutoContainer,    manual: false },
+    ];
+
+    ARM_MODE_TABS.forEach(({ tab, box, manual }) => {
+      tab.addEventListener('click', () => {
+        if (manual && armAutoActive) setArmAuto(false);
+        else if (manual) stopArmLocal();
+        ARM_MODE_TABS.forEach(item => {
+          item.tab.classList.toggle('active', item.tab === tab);
+          item.box.classList.toggle('active-control', item.box === box);
+        });
+      });
+    });
+
     const ARM_SLIDERS = [
       { key: 'base',        trackId: 'baseJoyTrack',     knobId: 'baseJoyKnob',     txtId: 'dirBaseTxt',     pos: 'RIGHT', neg: 'LEFT' },
       { key: 'shoulder',    trackId: 'shoulderJoyTrack', knobId: 'shoulderJoyKnob', txtId: 'dirShoulderTxt', pos: 'UP',    neg: 'DOWN' },
@@ -589,9 +619,9 @@
         const el = document.getElementById(txtId);
         const isActive = Math.abs(val) > uiConfig.armDeadband;
         el.classList.toggle('active', isActive);
-        if (val > uiConfig.armDeadband) el.textContent = `${pos} / +${val.toFixed(2)}`;
-        else if (val < -uiConfig.armDeadband) el.textContent = `${neg} / ${val.toFixed(2)}`;
-        else el.textContent = 'HOLD / 0.00';
+        if (val > uiConfig.armDeadband) el.textContent = `${pos} / +1`;
+        else if (val < -uiConfig.armDeadband) el.textContent = `${neg} / -1`;
+        else el.textContent = 'HOLD / 0';
       });
     }
 
@@ -607,10 +637,20 @@
 
     function updateArmAutoUI(active, phaseText) {
       const btn = document.getElementById('armAutoBtn');
+      const badge = document.getElementById('armAutoBadge');
+      const phase = document.getElementById('armAutoPhase');
       const dot = document.getElementById('armDot');
       const txt = document.getElementById('armStateTxt');
       btn.classList.toggle('active', active);
-      btn.textContent = active ? '⏹ Auto' : '🤖 Auto';
+      btn.textContent = active ? '⏹ Stop Auto Sweep' : '🤖 Start Auto Sweep';
+      if (badge) {
+        badge.classList.toggle('active', active);
+        badge.textContent = active ? 'AUTO: ON' : 'AUTO: OFF';
+      }
+      if (phase) {
+        phase.textContent = phaseText || (active ? 'Autonomous arm sweep running' : 'Ready for autonomous sweep');
+      }
+      if (tabArmAuto) tabArmAuto.classList.toggle('auto-running', active);
       dot.classList.toggle('green', active);
       txt.textContent = active ? `Auto · ${phaseText || 'Sweep'}` : 'Manual';
     }
@@ -715,7 +755,7 @@
       updateArmDirUI();
       pushArmDir();
       const moving = armDir.base !== 0 || armDir.shoulder !== 0 || armDir.endEffector !== 0;
-      if (moving && !armTimer && !armAutoActive) armTimer = setInterval(pushArmDir, 100);
+      if (moving && !armTimer && !armAutoActive) armTimer = setInterval(pushArmDir, 400);
       if ((!moving || armAutoActive) && armTimer) { clearInterval(armTimer); armTimer = null; }
     }
 
@@ -741,8 +781,11 @@
       const dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
       knob.style.transform = `translateX(${dx}px)`;
       const nx = +(dx / maxX).toFixed(2);
-      armDir[key] = Math.abs(nx) < uiConfig.armDeadband ? 0 : nx;
-      syncArmStream();
+      const nextDir = Math.abs(nx) < uiConfig.armDeadband ? 0 : (nx > 0 ? 1 : -1);
+      if (armDir[key] !== nextDir) {
+        armDir[key] = nextDir;
+        syncArmStream();
+      }
     }
 
     function resetArmSlider() {
@@ -800,6 +843,8 @@
     const releaseAllArmBtns = () => {
       if (document.querySelector('.arm-dir-btn.active')) stopArmLocal();
     };
+    const armStopBtn = document.getElementById('armStopBtn');
+    if (armStopBtn) armStopBtn.addEventListener('click', stopArmLocal);
     window.addEventListener('blur', releaseAllArmBtns);
     document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllArmBtns(); });
 
@@ -1289,10 +1334,10 @@
 
       // Open-loop velocity integration (direction only, holds position when centered)
       if (isConnected || isSimMode) {
-        const armSpeedScale = 1500 / Math.max(600, uiConfig.armStepDelayUs);
-        armCur.base = (armCur.base + armDir.base * 1.8 * armSpeedScale + 360) % 360;
-        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.25 * armSpeedScale));
-        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.5 * armSpeedScale));
+        const armSpeedScale = Math.max(10, uiConfig.armSpeedSps || 50) / 50.0;
+        armCur.base = (armCur.base + armDir.base * 1.4 * armSpeedScale + 360) % 360;
+        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.0 * armSpeedScale));
+        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.2 * armSpeedScale));
       }
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
@@ -1766,9 +1811,94 @@
   const $ = id => document.getElementById(id);
   const modal = $('navModal');
   const nav = {
-    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0, mpu_ok: false, mag_addr: 'none', recoveries: 0, mag_radius: 0, calibrating: false },
+    imu: { yaw: 0, roll: 0, pitch: 0, online: false, ts: 0, mpu_ok: false, mag_addr: 'none', recoveries: 0, mag_radius: 0, calibrating: false, phase: 'boot', cal_rem_ms: 0, mission_ready: false },
     gps: { lat: 0, lon: 0, sats: 0, fix: false, chars: 0, online: false, ts: 0 },
   };
+  let prevMissionReady = false;
+  window.__imuMissionState = { ready: false, phase: 'boot' };
+
+  function updateMissionUI() {
+    const pill = $('missionPill');
+    const pillTxt = $('missionTxt');
+    const banner = $('imuCalBanner');
+    const bannerTxt = $('imuCalBannerTxt');
+    const skipBtn = $('imuSkipCalBtn');
+    const phase = nav.imu.phase || 'boot';
+    const remS = Math.max(0, Math.ceil((nav.imu.cal_rem_ms || 0) / 1000));
+    const ready = !!nav.imu.mission_ready;
+
+    window.__imuMissionState = { ready, phase };
+
+    if (!isConnected && !isSimMode) {
+      if (pill) { pill.className = 'mission-pill'; pillTxt.textContent = 'IMU: Standby'; }
+      if (banner) banner.hidden = true;
+      return;
+    }
+
+    if (isSimMode && !isConnected) {
+      if (pill) { pill.className = 'mission-pill ready'; pillTxt.textContent = '✅ Sim Ready — Start Mission'; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner ready';
+        bannerTxt.textContent = '✅ Sim Mode Ready — Can Start Mission';
+        if (skipBtn) skipBtn.hidden = true;
+      }
+      window.__imuMissionState = { ready: true, phase: 'ready' };
+      return;
+    }
+
+    if (ready) {
+      if (pill) { pill.className = 'mission-pill ready'; pillTxt.textContent = '✅ Ready to Start Mission'; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner ready';
+        bannerTxt.textContent = '✅ Calibration Done — Ready to Start Mission!';
+        if (skipBtn) skipBtn.hidden = true;
+      }
+      if (!prevMissionReady) {
+        logSerial('IMU Calibration complete — Ready to start mission!');
+      }
+    } else if (phase === 'fault') {
+      if (pill) { pill.className = 'mission-pill fault'; pillTxt.textContent = '⚠️ IMU Sensor Fault'; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner fault';
+        bannerTxt.textContent = '⚠️ IMU not detected — retrying I2C…';
+        if (skipBtn) skipBtn.hidden = true;
+      }
+    } else if (phase === 'mag_cal') {
+      const msg = `🧭 Calibrating IMU (${remS}s) — Rotate rover in all directions`;
+      if (pill) { pill.className = 'mission-pill calibrating'; pillTxt.textContent = msg; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner calibrating';
+        bannerTxt.textContent = msg;
+        if (skipBtn) skipBtn.hidden = false;
+      }
+    } else if (phase === 'gyro_cal') {
+      const msg = '⏳ Gyro Bias Cal — Keep rover still…';
+      if (pill) { pill.className = 'mission-pill calibrating'; pillTxt.textContent = msg; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner calibrating';
+        bannerTxt.textContent = msg;
+        if (skipBtn) skipBtn.hidden = true;
+      }
+    } else {
+      const msg = remS > 0 ? `⏳ Locking Heading (${remS}s)…` : '⏳ Locking Heading…';
+      if (pill) { pill.className = 'mission-pill calibrating'; pillTxt.textContent = msg; }
+      if (banner) {
+        banner.hidden = false;
+        banner.className = 'imu-cal-banner calibrating';
+        bannerTxt.textContent = `${msg} (keep rover still)`;
+        if (skipBtn) skipBtn.hidden = true;
+      }
+    }
+    prevMissionReady = ready;
+    if (typeof updateRoverAutoUI === 'function' && !roverAutoActive) {
+      updateRoverAutoUI(false);
+    }
+  }
   let compassUnwrapped = null;
   function unwrappedCompassRot(h) {
     const target = -h;
@@ -1876,6 +2006,7 @@
       }
     }
     $('navLiveDot').classList.toggle('flash', live || gpsLive());
+    updateMissionUI();
     if (!isOpen()) return;
 
     $('navYaw').textContent = live ? `${Math.round(h) % 360}° ${cardinal(h)}` : 'NO DATA';
@@ -1942,10 +2073,20 @@
       recoveries: m.recoveries | 0,
       mag_radius: +m.mag_radius || 0,
       calibrating: !!m.calibrating,
+      phase: m.phase || 'boot',
+      cal_rem_ms: m.cal_rem_ms | 0,
+      mission_ready: !!m.mission_ready,
       ts: m.online ? Date.now() : 0,
     };
     render();
   });
+
+  const skipCalBtn = $('imuSkipCalBtn');
+  if (skipCalBtn) {
+    skipCalBtn.addEventListener('click', () => {
+      if (isConnected) socket.emit('skip_mag_cal', {});
+    });
+  }
 
   socket.on('mag_cal_done', res => {
     if (!res) return;
@@ -1988,7 +2129,7 @@
     simHdg = norm360(simHdg + roverState.vx * 4);                    // turning right increases heading
     nav.imu = { yaw: HEADING_SIGN * (simHdg - HEADING_OFFSET), roll: Math.sin(t / 900) * 3,
                 pitch: Math.sin(t / 1300) * 2, online: true, mpu_ok: true, mag_addr: '0x0D', recoveries: 0,
-                mag_radius: 420, calibrating: false, ts: t };
+                mag_radius: 420, calibrating: false, phase: 'ready', cal_rem_ms: 0, mission_ready: true, ts: t };
     if (++simN % 10 === 0) {
       nav.gps = { lat: roverState.lat, lon: roverState.lon, sats: 9, fix: true, chars: simN * 8, online: true, ts: t };
       $('satTxt').textContent = 9;
@@ -2170,7 +2311,7 @@ let stopTimedDriveUI = () => {};
       rightPwm: clampNum(document.getElementById('cfgRightPwmNum').value, 0, 255, uiConfig.rightPwm, true),
       joyDeadzone: clampNum(document.getElementById('cfgJoyDeadzone').value, 0.05, 0.40, uiConfig.joyDeadzone),
       armDeadband: clampNum(document.getElementById('cfgArmDeadband').value, 0.05, 0.40, uiConfig.armDeadband),
-      armStepDelayUs: clampNum(document.getElementById('cfgArmStepDelayUs').value, 600, 4000, uiConfig.armStepDelayUs, true),
+      armSpeedSps: clampNum(document.getElementById('cfgArmSpeedSps').value, 10, 200, uiConfig.armSpeedSps, true),
       watchdogS: clampNum(document.getElementById('cfgWatchdogS').value, 0.2, 3.0, uiConfig.watchdogS),
       patrolSpeed: clampNum(document.getElementById('cfgPatrolSpeed').value, 0.1, 1.0, uiConfig.patrolSpeed),
       patrolFwdS: clampNum(document.getElementById('cfgPatrolFwdS').value, 0.5, 10.0, uiConfig.patrolFwdS),
@@ -2209,8 +2350,8 @@ let stopTimedDriveUI = () => {};
     document.getElementById('cfgJoyDeadzoneVal').textContent = Number(cfg.joyDeadzone).toFixed(2);
     document.getElementById('cfgArmDeadband').value = cfg.armDeadband;
     document.getElementById('cfgArmDeadbandVal').textContent = Number(cfg.armDeadband).toFixed(2);
-    document.getElementById('cfgArmStepDelayUs').value = cfg.armStepDelayUs;
-    document.getElementById('cfgArmStepDelayUsVal').textContent = `${cfg.armStepDelayUs} µs`;
+    document.getElementById('cfgArmSpeedSps').value = cfg.armSpeedSps;
+    document.getElementById('cfgArmSpeedSpsVal').textContent = `${cfg.armSpeedSps} sps`;
     document.getElementById('cfgWatchdogS').value = cfg.watchdogS;
 
     document.getElementById('cfgPatrolSpeed').value = cfg.patrolSpeed;
@@ -2248,7 +2389,7 @@ let stopTimedDriveUI = () => {};
   bindRangeAndNum('cfgLeftPwm', 'cfgLeftPwmNum', 0, 255);
   bindRangeAndNum('cfgRightPwm', 'cfgRightPwmNum', 0, 255);
   bindRangeAndLabel('cfgPatrolSpeed', 'cfgPatrolSpeedVal', v => `${Math.round(v * 100)}%`);
-  bindRangeAndLabel('cfgArmStepDelayUs', 'cfgArmStepDelayUsVal', v => `${Math.round(v)} µs`);
+  bindRangeAndLabel('cfgArmSpeedSps', 'cfgArmSpeedSpsVal', v => `${Math.round(v)} sps`);
   bindRangeAndLabel('cfgJoyDeadzone', 'cfgJoyDeadzoneVal', v => v.toFixed(2));
   bindRangeAndLabel('cfgArmDeadband', 'cfgArmDeadbandVal', v => v.toFixed(2));
 
