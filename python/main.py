@@ -37,6 +37,14 @@ try:
 except Exception:
     cv2 = None
 
+# USB serial to the Arduino Mega rover controller (optional: rover just won't move without it)
+try:
+    import serial
+    from serial.tools import list_ports
+except Exception:
+    serial = None
+    list_ports = None
+
 # Bridge talks to the sketch on the MCU. If it is missing or the sketch does not
 # provide these functions yet, calls are logged and skipped instead of crashing.
 try:
@@ -48,6 +56,9 @@ web_ui = WebUI()
 db = TimeSeriesStore()
 
 WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
+MEGA_PORT = os.environ.get("MEGA_PORT", "")          # e.g. /dev/ttyACM0 ; empty = auto-detect
+MEGA_BAUD = int(os.environ.get("MEGA_BAUD", "115200"))
+ROVER_MAX_PWM = int(os.environ.get("ROVER_MAX_PWM", "100"))   # joystick full-scale -> PWM (0..255)
 FEED_PORT = int(os.environ.get("FEED_PORT", "8081"))
 DETECT_PORT = int(os.environ.get("DETECT_PORT", "8082"))
 
@@ -126,12 +137,121 @@ def wheel_speeds(linear, angular):
     return left, right
 
 
+class MegaLink:
+    """USB-serial link to the Arduino Mega rover controller (mega_code firmware).
+
+    Sends the firmware's text commands ("o <left_pwm> <right_pwm>", "s") at
+    115200 baud. Finds the Mega automatically, reconnects if the USB cable or
+    hub is unplugged, and re-sends the last drive command every KEEPALIVE_S
+    while moving so the firmware's MOTOR_CMD_TIMEOUT_MS never trips mid-move.
+    """
+    BOOT_WAIT_S = 2.5     # the Mega resets when the port opens; ignore commands until it is up
+    KEEPALIVE_S = 0.2
+    STOP_CMD = "s"
+
+    def __init__(self):
+        self.ser = None
+        self.ready_at = 0.0
+        self.last_cmd = self.STOP_CMD
+        self.last_sent = 0.0
+        self.io_lock = threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def connected(self):
+        return self.ser is not None
+
+    @staticmethod
+    def _find_port():
+        if MEGA_PORT:
+            return MEGA_PORT
+        if list_ports is None:
+            return None
+        ports = list(list_ports.comports())
+        for p in ports:                       # genuine Mega 2560 (Arduino VID)
+            if p.vid == 0x2341 and p.pid in (0x0042, 0x0010, 0x0242, 0x0043):
+                return p.device
+        for p in ports:                       # clones: CH340 / FTDI
+            if p.vid in (0x1A86, 0x0403):
+                return p.device
+        for p in ports:                       # any other USB-serial device
+            if "ttyACM" in p.device or "ttyUSB" in p.device:
+                return p.device
+        return None
+
+    def _drop(self, why):
+        with self.io_lock:
+            ser, self.ser = self.ser, None
+            self.last_cmd = self.STOP_CMD     # never resume an old drive command
+        try:
+            if ser:
+                ser.close()
+        except Exception:
+            pass
+        log(f"Mega link lost: {why}")
+
+    def _run(self):
+        while True:
+            ser = self.ser
+            if ser is None:
+                if serial is None:
+                    log("pyserial not installed - rover serial control disabled")
+                    return
+                port = self._find_port()
+                if not port:
+                    time.sleep(2.0)
+                    continue
+                try:
+                    new = serial.Serial(port, MEGA_BAUD, timeout=0.1, write_timeout=0.5)
+                except Exception as e:
+                    log(f"Mega open failed on {port}: {e}")
+                    time.sleep(2.0)
+                    continue
+                with self.io_lock:
+                    self.ser = new
+                    self.ready_at = time.time() + self.BOOT_WAIT_S
+                    self.last_cmd = self.STOP_CMD
+                log(f"Mega connected on {port} @ {MEGA_BAUD}")
+                continue
+            try:
+                data = ser.read(256)          # drain replies so the buffer never fills
+                if data and b"ERR" in data:
+                    log(f"Mega: {data.decode(errors='ignore').strip()}")
+                if (self.last_cmd != self.STOP_CMD
+                        and time.time() - self.last_sent >= self.KEEPALIVE_S):
+                    self._write(self.last_cmd)
+            except Exception as e:
+                self._drop(e)
+
+    def _write(self, line):
+        if time.time() < self.ready_at:
+            return
+        with self.io_lock:
+            ser = self.ser
+            if ser is None:
+                return
+            try:
+                ser.write((line + "\n").encode())
+                self.last_sent = time.time()
+            except Exception as e:
+                err = e
+            else:
+                return
+        self._drop(err)
+
+    def send(self, line):
+        self.last_cmd = line
+        self._write(line)
+
+
+mega = MegaLink()
+
+
 def drive_rover(left, right):
-    """Hook for the rover base (-1..1 per side). Intentionally empty on the UNO Q:
-    the CNC shield's X/Y drivers now belong to the robotic arm (base / hand), so
-    calling set_motor_x / set_motor_y here would move the arm. Wire this to the
-    Mega rover controller (pyserial) when it is integrated."""
-    pass
+    """left / right in -1..1 -> 'o <pwm1> <pwm2>' on the Mega (Motor 1 = left, Motor 2 = right)."""
+    l = int(round(max(-1.0, min(1.0, left)) * ROVER_MAX_PWM))
+    r = int(round(max(-1.0, min(1.0, right)) * ROVER_MAX_PWM))
+    mega.send(MegaLink.STOP_CMD if (l == 0 and r == 0) else f"o {l} {r}")
 
 
 def apply_drive():

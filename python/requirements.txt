@@ -3,3 +3,4 @@ numpy
 onnxruntime
 pillow
 psutil
+pyserial

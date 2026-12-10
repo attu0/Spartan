@@ -52,7 +52,7 @@ constexpr bool MOTOR1_REVERSE = true;  // false = normal, true = reversed
 constexpr bool MOTOR2_REVERSE = false;  // false = normal, true = reversed
 
 // --- Motor Speed & Safety Settings ---
-constexpr uint8_t DEFAULT_MOTOR_PWM = 60;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
+constexpr uint8_t DEFAULT_MOTOR_PWM = 80;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
 constexpr uint8_t MAX_MOTOR_PWM = 255;      // Upper PWM limit (0-255)
 #define MOTOR_CMD_TIMEOUT_MS 0UL            // Auto-stop timeout in ms (0 = disabled)
 
