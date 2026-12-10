@@ -104,6 +104,8 @@
       } else if (!isConnected) {
         setRoverAuto(false, true);
         setArmAuto(false, true);
+        setRelay(false, true);
+        setBuzzer(false, true);
         roverState.dir = 'STOP';
         roverState.rpmL = 0;
         roverState.rpmR = 0;
@@ -139,6 +141,8 @@
       setLink(false, 'Link lost');
       setRoverAuto(false, true);
       setArmAuto(false, true);
+      setRelay(false, true);
+      setBuzzer(false, true);
       stopDriveLocal();
       stopArmLocal();
       logSerial('Link lost - rover & arm stop after 0.5 s without commands');
@@ -162,6 +166,8 @@
     socket.on('cnn_result', data => applyCNNResult(data));
     socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
     socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
+    socket.on('relay_state', data => applyRemoteRelay(data));
+    socket.on('buzzer_state', data => applyRemoteBuzzer(data));
 
     // ==================== CONTROL MODE TOGGLE (JOYSTICK vs D-PAD vs AUTO) ====================
     const tabJoy = document.getElementById('tabJoy');
@@ -319,11 +325,55 @@
     function emergencyStop() {
       setRoverAuto(false, true);
       setArmAuto(false, true);
+      setRelay(false, true);
+      setBuzzer(false, true);
       stopDriveLocal();
       stopArmLocal();
       if (isConnected) socket.emit('estop', {});
       logSerial('EMERGENCY STOP — All motors & arm actuators halted');
     }
+
+    // ---- Rover Buzzer (Momentary Horn: pin 10, b 1 / b 0) ----
+    let buzzerActive = false;
+    const roverBuzzerBtn = document.getElementById('roverBuzzerBtn');
+
+    function updateBuzzerUI(on) {
+      buzzerActive = !!on;
+      roverBuzzerBtn.classList.toggle('active', buzzerActive);
+      roverBuzzerBtn.setAttribute('aria-pressed', buzzerActive ? 'true' : 'false');
+      roverBuzzerBtn.textContent = buzzerActive ? '🔊 Buzzing' : '🔊 Buzzer';
+    }
+
+    function applyRemoteBuzzer(data) {
+      if (!data) return;
+      updateBuzzerUI(!!data.on);
+    }
+
+    function setBuzzer(on, silent = false) {
+      const next = !!on;
+      if (next && !requireActiveHardware()) return false;
+      if (buzzerActive === next) {
+        updateBuzzerUI(next);
+        return true;
+      }
+      updateBuzzerUI(next);
+      if (isConnected && !silent) socket.emit('buzzer', { on: next });
+      if (!silent) logSerial(`Buzzer (pin 10): ${next ? 'ON' : 'OFF'}`);
+      return true;
+    }
+
+    roverBuzzerBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (roverBuzzerBtn.setPointerCapture) roverBuzzerBtn.setPointerCapture(e.pointerId);
+      setBuzzer(true);
+    });
+    const releaseBuzzer = () => {
+      if (buzzerActive) setBuzzer(false);
+    };
+    roverBuzzerBtn.addEventListener('pointerup', releaseBuzzer);
+    roverBuzzerBtn.addEventListener('pointercancel', releaseBuzzer);
+    window.addEventListener('blur', releaseBuzzer);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseBuzzer(); });
 
     // D-pad (pointer events: mouse + touch, pointer captured so sliding off the button still releases)
     document.querySelectorAll('.dpad-btn').forEach(btn => {
@@ -548,6 +598,40 @@
 
     document.getElementById('armAutoBtn').addEventListener('click', () => {
       setArmAuto(!armAutoActive);
+    });
+
+    // ---- Robotic Arm Relay (Toggle: pin 11, r 1 / r 0) ----
+    let relayOn = false;
+    const armRelayBtn = document.getElementById('armRelayBtn');
+
+    function updateRelayUI(on) {
+      relayOn = !!on;
+      armRelayBtn.classList.toggle('active', relayOn);
+      armRelayBtn.setAttribute('aria-pressed', relayOn ? 'true' : 'false');
+      armRelayBtn.textContent = relayOn ? '⚡ Relay: ON' : '⚡ Relay';
+    }
+
+    function applyRemoteRelay(data) {
+      if (!data) return;
+      updateRelayUI(!!data.on);
+    }
+
+    function setRelay(on, silent = false) {
+      const next = !!on;
+      if (next && !requireActiveHardware()) return false;
+      if (relayOn === next) {
+        updateRelayUI(next);
+        return true;
+      }
+      updateRelayUI(next);
+      if (isConnected && !silent) socket.emit('relay', { on: next });
+      if (!silent) logSerial(`Relay (pin 11): ${next ? 'ON' : 'OFF'}`);
+      return true;
+    }
+
+    armRelayBtn.addEventListener('click', () => {
+      if (!requireActiveHardware()) return;
+      setRelay(!relayOn);
     });
 
     function syncArmStream() {

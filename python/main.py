@@ -72,6 +72,8 @@ state = {
     "arm_auto": False,
     "rover_auto_token": 0,
     "arm_auto_token": 0,
+    "relay": False,
+    "buzzer": False,
 }
 lock = threading.Lock()
 
@@ -223,7 +225,7 @@ class MegaLink:
             except Exception as e:
                 self._drop(e)
 
-    def _write(self, line):
+    def _write(self, line, track_keepalive=True):
         if time.time() < self.ready_at:
             return
         with self.io_lock:
@@ -232,7 +234,8 @@ class MegaLink:
                 return
             try:
                 ser.write((line + "\n").encode())
-                self.last_sent = time.time()
+                if track_keepalive:
+                    self.last_sent = time.time()
             except Exception as e:
                 err = e
             else:
@@ -241,7 +244,11 @@ class MegaLink:
 
     def send(self, line):
         self.last_cmd = line
-        self._write(line)
+        self._write(line, track_keepalive=True)
+
+    def send_once(self, line):
+        """Send a one-shot serial command (e.g. relay/buzzer) without altering drive keepalive."""
+        self._write(line, track_keepalive=False)
 
 
 mega = MegaLink()
@@ -336,11 +343,17 @@ def on_estop(sid, data):
         state["arm_auto"] = False
         state["rover_auto_token"] += 1
         state["arm_auto_token"] += 1
+        state["relay"] = False
+        state["buzzer"] = False
         stop_motors()
         stop_arm()
+        mega.send_once("r 0")
+        mega.send_once("b 0")
         mcu("stop_all")
     _send_ui_safe("rover_auto_state", {"active": False})
     _send_ui_safe("arm_auto_state", {"active": False})
+    _send_ui_safe("relay_state", {"on": False})
+    _send_ui_safe("buzzer_state", {"on": False})
     log("E-STOP")
 
 
@@ -517,8 +530,27 @@ def on_vision_mode(sid, data):
     log(f"Vision mode -> {res['mode']}" + (f" ({res['target']})" if res["mode"] == "yolo" else ""))
 
 
+def on_relay(sid, data):
+    on = bool((data or {}).get("on", False))
+    with lock:
+        state["relay"] = on
+    mega.send_once("r 1" if on else "r 0")
+    _send_ui_safe("relay_state", {"on": on})
+    log(f"Relay (pin 11): {'ON' if on else 'OFF'}")
+
+
+def on_buzzer(sid, data):
+    on = bool((data or {}).get("on", False))
+    with lock:
+        state["buzzer"] = on
+    mega.send_once("b 1" if on else "b 0")
+    _send_ui_safe("buzzer_state", {"on": on})
+    log(f"Buzzer (pin 10): {'ON' if on else 'OFF'}")
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
+                 ("relay", on_relay), ("buzzer", on_buzzer),
                  ("cnn_predict", on_cnn_predict), ("vision_mode", on_vision_mode)]:
     web_ui.on_message(name, fn)
 

@@ -45,7 +45,10 @@
       <section class="brick-card" id="panelRover" data-panel="rover">
         <div class="brick-header">
           <span class="brick-title">Rover</span>
-          <span class="brick-status"><span class="dot green" id="roverDot"></span><span id="roverStateTxt">Standby</span></span>
+          <div class="arm-header-actions">
+            <span class="brick-status"><span class="dot green" id="roverDot"></span><span id="roverStateTxt">Standby</span></span>
+            <button class="btn-secondary btn-header-action" id="roverBuzzerBtn" aria-pressed="false" title="Hold to sound buzzer (Mega pin 10: b 1 / b 0)">🔊 Buzzer</button>
+          </div>
         </div>
 
         <div class="viewport-box vp-rover">
@@ -115,6 +118,7 @@
           <span class="brick-title">Robotic Arm</span>
           <div class="arm-header-actions">
             <span class="brick-status"><span class="dot" id="armDot"></span><span id="armStateTxt">Manual</span></span>
+            <button class="btn-secondary btn-header-action" id="armRelayBtn" aria-pressed="false" title="Toggle relay (Mega pin 11: r 1 / r 0)">⚡ Relay</button>
             <button class="btn-secondary btn-arm-auto" id="armAutoBtn" title="Toggle autonomous robotic arm scan sweep">🤖 Auto</button>
           </div>
         </div>
