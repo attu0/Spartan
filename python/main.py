@@ -16,6 +16,9 @@ from arduino.app_utils import App
 from arduino.app_bricks.web_ui import WebUI
 from arduino.app_bricks.dbstorage_tsstore import TimeSeriesStore
 
+from waypoint_nav import compute_waypoint_cmd, validate_mission_settings, validate_waypoints
+from route_store import RouteStore
+
 # Optional heavy modules: if they fail to import, the rover/arm/IMU/GPS still run.
 try:
     from leaf_model import classify
@@ -56,6 +59,7 @@ except Exception:
 
 web_ui = WebUI()
 db = TimeSeriesStore()
+route_store = RouteStore(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes.json"))
 
 # --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---
 WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
@@ -118,6 +122,10 @@ state = {
     "timed_drive_token": 0,
     "timed_left": 0.0,
     "timed_right": 0.0,
+    "waypoint_active": False,
+    "waypoint_token": 0,
+    "waypoint_list": [],
+    "waypoint_idx": 0,
     "relay": False,
     "buzzer": False,
 }
@@ -548,11 +556,21 @@ def _persist_config_to_code(cfg, root_dir=None):
     return saved
 
 
+def _cancel_waypoint_locked():
+    """Cancel any active waypoint mission while holding `lock`."""
+    was_wp = state["waypoint_active"]
+    if was_wp:
+        state["waypoint_active"] = False
+        state["waypoint_token"] += 1
+    return was_wp
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
+        was_wp = _cancel_waypoint_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -567,6 +585,8 @@ def on_drive(sid, data):
         _send_ui_safe("rover_auto_state", {"active": False})
     if was_timed:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "manual_override"})
 
 
 def on_estop(sid, data):
@@ -577,6 +597,7 @@ def on_estop(sid, data):
         state["rover_auto_token"] += 1
         state["arm_auto_token"] += 1
         state["timed_drive_token"] += 1
+        was_wp = _cancel_waypoint_locked()
         state["timed_left"] = 0.0
         state["timed_right"] = 0.0
         state["relay"] = False
@@ -589,6 +610,8 @@ def on_estop(sid, data):
     _send_ui_safe("rover_auto_state", {"active": False})
     _send_ui_safe("arm_auto_state", {"active": False})
     _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "estop"})
     _send_ui_safe("relay_state", {"on": False})
     _send_ui_safe("buzzer_state", {"on": False})
     log("E-STOP")
@@ -625,6 +648,7 @@ def on_rover_auto(sid, data):
             return
     with lock:
         was_timed = state["timed_drive_active"]
+        was_wp = _cancel_waypoint_locked()
         if was_timed:
             state["timed_drive_active"] = False
             state["timed_drive_token"] += 1
@@ -635,6 +659,8 @@ def on_rover_auto(sid, data):
             stop_motors()
     if was_timed:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "auto_patrol"})
     if not enabled:
         _send_ui_safe("rover_auto_state", {"active": False})
         log("Rover Auto Patrol: OFF")
@@ -844,6 +870,7 @@ def on_timed_drive(sid, data):
 
     with lock:
         was_auto = state["rover_auto"]
+        was_wp = _cancel_waypoint_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -865,6 +892,8 @@ def on_timed_drive(sid, data):
 
     if was_auto:
         _send_ui_safe("rover_auto_state", {"active": False})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "timed_drive"})
 
     if left_pwm == 0 and right_pwm == 0:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
@@ -936,8 +965,285 @@ def on_reset_imu_ref(sid, data):
     log("IMU: reference heading zeroed")
 
 
+def _run_waypoint_mission(token, waypoints, opts):
+    """10 Hz GPS+IMU waypoint navigation loop running independently on the UNO Q."""
+    wp_idx = 0
+    total = len(waypoints)
+    last_push = 0.0
+
+    while True:
+        with lock:
+            if not state["waypoint_active"] or state["waypoint_token"] != token:
+                return
+
+        gps_snap = read_gps()
+        imu_snap = read_imu()
+
+        if not gps_snap["fix"] or not imu_snap["online"]:
+            reason = "GPS fix lost" if not gps_snap["fix"] else "IMU stream offline"
+            with lock:
+                if state["waypoint_active"] and state["waypoint_token"] == token:
+                    state["waypoint_active"] = False
+                    state["waypoint_token"] += 1
+                    stop_motors()
+            _send_ui_safe("waypoint_state", {
+                "active": False,
+                "status": "error",
+                "error": reason,
+                "wp_idx": wp_idx,
+                "total_wps": total,
+            })
+            log(f"Waypoint mission aborted: {reason}")
+            return
+
+        wp = waypoints[wp_idx]
+        cmd = compute_waypoint_cmd(
+            gps_snap["lat"], gps_snap["lon"], imu_snap["yaw"],
+            wp["lat"], wp["lon"], opts,
+        )
+
+        if cmd["reached"]:
+            is_last = (wp_idx >= total - 1)
+            pass_through = bool(wp.get("pass_through", False)) and not is_last
+            if opts.get("beepOnReach", True):
+                mega.send_once("b p 180")
+
+            if pass_through:
+                log(f"Waypoint {wp_idx + 1}/{total} ({wp['label']}) passed through")
+                wp_idx += 1
+                with lock:
+                    if not state["waypoint_active"] or state["waypoint_token"] != token:
+                        return
+                    state["waypoint_idx"] = wp_idx
+                _send_ui_safe("waypoint_state", {
+                    "active": True,
+                    "status": "waypoint_passed",
+                    "wp_idx": wp_idx,
+                    "total_wps": total,
+                    "lat": gps_snap["lat"],
+                    "lon": gps_snap["lon"],
+                    "target_lat": waypoints[wp_idx]["lat"],
+                    "target_lon": waypoints[wp_idx]["lon"],
+                    "dist_m": cmd["dist_m"],
+                    "target_bearing": cmd["target_bearing"],
+                    "heading_deg": cmd["heading_deg"],
+                    "heading_error": cmd["heading_error"],
+                })
+                continue
+
+            with lock:
+                if not state["waypoint_active"] or state["waypoint_token"] != token:
+                    return
+                stop_motors()
+
+            if is_last:
+                with lock:
+                    if state["waypoint_active"] and state["waypoint_token"] == token:
+                        state["waypoint_active"] = False
+                        state["waypoint_token"] += 1
+                if opts.get("beepOnReach", True):
+                    time.sleep(0.22)
+                    mega.send_once("b p 220")
+                _send_ui_safe("waypoint_state", {
+                    "active": False,
+                    "status": "completed",
+                    "wp_idx": wp_idx,
+                    "total_wps": total,
+                    "lat": gps_snap["lat"],
+                    "lon": gps_snap["lon"],
+                    "target_lat": wp["lat"],
+                    "target_lon": wp["lon"],
+                    "dist_m": cmd["dist_m"],
+                    "target_bearing": cmd["target_bearing"],
+                    "heading_deg": cmd["heading_deg"],
+                    "heading_error": cmd["heading_error"],
+                    "pwm_l": 0,
+                    "pwm_r": 0,
+                })
+                log(f"Waypoint mission complete! ({total} waypoints reached)")
+                return
+
+            log(f"Waypoint {wp_idx + 1}/{total} ({wp['label']}) reached — advancing")
+            wp_idx += 1
+            with lock:
+                if not state["waypoint_active"] or state["waypoint_token"] != token:
+                    return
+                state["waypoint_idx"] = wp_idx
+            _send_ui_safe("waypoint_state", {
+                "active": True,
+                "status": "waypoint_reached",
+                "wp_idx": wp_idx,
+                "total_wps": total,
+                "lat": gps_snap["lat"],
+                "lon": gps_snap["lon"],
+                "target_lat": waypoints[wp_idx]["lat"],
+                "target_lon": waypoints[wp_idx]["lon"],
+                "dist_m": cmd["dist_m"],
+                "target_bearing": cmd["target_bearing"],
+                "heading_deg": cmd["heading_deg"],
+                "heading_error": cmd["heading_error"],
+                "pwm_l": 0,
+                "pwm_r": 0,
+            })
+            pause_until = time.monotonic() + 1.0
+            while time.monotonic() < pause_until:
+                time.sleep(0.1)
+                with lock:
+                    if not state["waypoint_active"] or state["waypoint_token"] != token:
+                        return
+            continue
+
+        with lock:
+            if not state["waypoint_active"] or state["waypoint_token"] != token:
+                return
+            state["linear"] = cmd["linear"]
+            state["angular"] = cmd["angular"]
+            state["last_cmd"] = time.time()
+            apply_drive()
+            pwm_l, pwm_r = wheel_pwms(cmd["linear"], cmd["angular"])
+
+        now_mono = time.monotonic()
+        if now_mono - last_push >= 0.2:
+            last_push = now_mono
+            _send_ui_safe("waypoint_state", {
+                "active": True,
+                "status": "navigating",
+                "wp_idx": wp_idx,
+                "total_wps": total,
+                "wp_label": wp["label"],
+                "lat": gps_snap["lat"],
+                "lon": gps_snap["lon"],
+                "target_lat": wp["lat"],
+                "target_lon": wp["lon"],
+                "dist_m": cmd["dist_m"],
+                "target_bearing": cmd["target_bearing"],
+                "heading_deg": cmd["heading_deg"],
+                "heading_error": cmd["heading_error"],
+                "action": cmd["action"],
+                "linear": cmd["linear"],
+                "angular": cmd["angular"],
+                "pwm_l": pwm_l,
+                "pwm_r": pwm_r,
+            })
+
+        time.sleep(0.1)
+
+
+def on_waypoint_mission(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    action = str(payload.get("action", "start" if payload.get("enabled", True) else "stop")).lower()
+
+    if action == "stop":
+        with lock:
+            _cancel_waypoint_locked()
+            stop_motors()
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped"})
+        log("Waypoint mission stopped")
+        return
+
+    try:
+        waypoints = validate_waypoints(payload.get("waypoints"))
+        opts = validate_mission_settings(payload.get("settings"))
+    except ValueError as e:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "blocked", "error": str(e)})
+        log(f"Waypoint mission rejected: {e}")
+        return
+
+    force = bool(payload.get("force", False))
+    if not force:
+        with sensor_lock:
+            diag_seen = imu_diag["ts"] > 0
+            imu_ready = imu_diag["mission_ready"]
+        gps_snap = read_gps()
+        if diag_seen and not imu_ready:
+            msg = "Waiting for IMU calibration to complete"
+            _send_ui_safe("waypoint_state", {"active": False, "status": "blocked", "error": msg})
+            log(f"Waypoint mission locked: {msg}")
+            return
+        if not gps_snap["fix"]:
+            msg = "Waiting for valid GPS fix"
+            _send_ui_safe("waypoint_state", {"active": False, "status": "blocked", "error": msg})
+            log(f"Waypoint mission locked: {msg}")
+            return
+
+    with lock:
+        was_auto = state["rover_auto"]
+        was_timed = state["timed_drive_active"]
+        if was_auto:
+            state["rover_auto"] = False
+            state["rover_auto_token"] += 1
+        if was_timed:
+            state["timed_drive_active"] = False
+            state["timed_drive_token"] += 1
+        state["waypoint_active"] = True
+        state["waypoint_token"] += 1
+        state["waypoint_list"] = waypoints
+        state["waypoint_idx"] = 0
+        token = state["waypoint_token"]
+
+    if was_auto:
+        _send_ui_safe("rover_auto_state", {"active": False})
+    if was_timed:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+
+    log(f"Waypoint mission started ({len(waypoints)} points)")
+    threading.Thread(
+        target=_run_waypoint_mission,
+        args=(token, waypoints, opts),
+        daemon=True,
+    ).start()
+
+
+def on_route_list(sid, data):
+    _send_ui_safe("route_list_result", {"ok": True, "routes": route_store.list_routes()})
+
+
+def on_route_save(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    try:
+        saved = route_store.save_route(
+            payload.get("name"),
+            payload.get("waypoints"),
+            payload.get("settings"),
+        )
+        _send_ui_safe("route_save_result", {"ok": True, "route": saved})
+        _send_ui_safe("route_list_result", {"ok": True, "routes": route_store.list_routes()})
+        log(f"Route saved on rover: {saved['name']} ({len(saved['waypoints'])} pts)")
+    except Exception as e:
+        _send_ui_safe("route_save_result", {"ok": False, "error": str(e)})
+        log(f"Route save failed: {e}")
+
+
+def on_route_load(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    try:
+        route = route_store.get_route(payload.get("name"))
+        if route is None:
+            _send_ui_safe("route_load_result", {"ok": False, "error": "Route not found"})
+            return
+        _send_ui_safe("route_load_result", {"ok": True, "route": route})
+    except Exception as e:
+        _send_ui_safe("route_load_result", {"ok": False, "error": str(e)})
+
+
+def on_route_delete(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    try:
+        name = str(payload.get("name") or "").strip()
+        deleted = route_store.delete_route(name)
+        _send_ui_safe("route_delete_result", {"ok": deleted, "name": name})
+        _send_ui_safe("route_list_result", {"ok": True, "routes": route_store.list_routes()})
+        if deleted:
+            log(f"Route deleted from rover: {name}")
+    except Exception as e:
+        _send_ui_safe("route_delete_result", {"ok": False, "error": str(e)})
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
+                 ("waypoint_mission", on_waypoint_mission),
+                 ("route_list", on_route_list), ("route_save", on_route_save),
+                 ("route_load", on_route_load), ("route_delete", on_route_delete),
                  ("relay", on_relay), ("buzzer", on_buzzer),
                  ("update_config", on_update_config), ("save_config", on_save_config),
                  ("timed_drive", on_timed_drive), ("relay_pulse", on_relay_pulse),

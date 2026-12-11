@@ -28,6 +28,8 @@
 
     let isSimMode = false;
     let isConnected = false;
+    let stopSimWaypointMission = () => {};
+    let handleRemoteWaypointState = () => {};
     const socket = io();
 
     // Rover + Live GPS coordinates
@@ -129,6 +131,7 @@
         logSerial('Sim Mode: ON — Rover, Robotic Arm & Stereo Depth/CNN sim enabled');
       } else if (!isConnected) {
         setRoverAuto(false, true);
+        stopSimWaypointMission(true);
         setArmAuto(false, true);
         setRelay(false, true);
         setBuzzer(false, true);
@@ -182,6 +185,7 @@
     socket.on('disconnect', () => {
       setLink(false, 'Link lost');
       setRoverAuto(false, true);
+      stopSimWaypointMission(true);
       setArmAuto(false, true);
       setRelay(false, true);
       setBuzzer(false, true);
@@ -208,6 +212,7 @@
     socket.on('log', m => logSerial(m));
     socket.on('cnn_result', data => applyCNNResult(data));
     socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
+    socket.on('waypoint_state', data => handleRemoteWaypointState(data));
     socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
     socket.on('relay_state', data => applyRemoteRelay(data));
     socket.on('buzzer_state', data => applyRemoteBuzzer(data));
@@ -350,6 +355,7 @@
       roverAutoActive = !!enabled;
 
       if (roverAutoActive) {
+        stopSimWaypointMission(true);
         heldKeys.clear();
         if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
         driveCmd = { linear: 0, angular: 0 };
@@ -376,6 +382,7 @@
     function setRoverDrive(dir) {
       if (!requireActiveHardware()) return;
       if (roverAutoActive) setRoverAuto(false);
+      stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       roverState.dir = dir;
       // linear: +forward, angular: +left (matches main.py and full joystick throw)
@@ -397,6 +404,7 @@
 
     function emergencyStop() {
       setRoverAuto(false, true);
+      stopSimWaypointMission(true);
       setArmAuto(false, true);
       setRelay(false, true);
       setBuzzer(false, true);
@@ -501,6 +509,7 @@
       if (!joyDragging) return;
       if (!requireActiveHardware()) { joyDragging = false; return; }
       if (roverAutoActive) setRoverAuto(false);
+      stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       const rect = joyBase.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
@@ -1259,8 +1268,11 @@
 
     function updateLiveGPS() {
       if ((isSimMode && !isConnected) && (Math.abs(roverState.rpmL) > 0 || Math.abs(roverState.rpmR) > 0)) {
-        roverState.lat += roverState.vy * 0.000004;
-        roverState.lon += roverState.vx * 0.000004;
+        const hdgRad = ((window.__spartanSimHeading || 0) * Math.PI) / 180;
+        const speedStep = roverState.vy * 0.00000035;
+        const cosLat = Math.max(0.2, Math.cos((roverState.lat * Math.PI) / 180));
+        roverState.lat += speedStep * Math.cos(hdgRad);
+        roverState.lon += (speedStep * Math.sin(hdgRad)) / cosLat;
       }
     }
 
@@ -2123,21 +2135,23 @@
 
   // ---- Sim Mode: synthetic heading / attitude / GPS so the panel can be demoed without the board ----
   let simHdg = 0, simN = 0;
+  window.__spartanSimHeading = 0;
   setInterval(() => {
     if (!isSimMode || isConnected) return;
     const t = Date.now();
     simHdg = norm360(simHdg + roverState.vx * 4);                    // turning right increases heading
+    window.__spartanSimHeading = simHdg;
     nav.imu = { yaw: HEADING_SIGN * (simHdg - HEADING_OFFSET), roll: Math.sin(t / 900) * 3,
                 pitch: Math.sin(t / 1300) * 2, online: true, mpu_ok: true, mag_addr: '0x0D', recoveries: 0,
                 mag_radius: 420, calibrating: false, phase: 'ready', cal_rem_ms: 0, mission_ready: true, ts: t };
-    if (++simN % 10 === 0) {
+    if (++simN % 10 === 0 || simN === 1) {
       nav.gps = { lat: roverState.lat, lon: roverState.lon, sats: 9, fix: true, chars: simN * 8, online: true, ts: t };
       $('satTxt').textContent = 9;
     }
     render();
   }, 100);
 
-  // Expose live GPS + IMU heading snapshot for the Scan Report Log
+  // Expose live GPS + IMU heading snapshot for the Scan Report Log & Waypoint Modal
   window.__spartanNav = () => {
     const gLive = gpsLive() && nav.gps.fix;
     return {
@@ -2145,6 +2159,11 @@
       lon: gLive ? nav.gps.lon : null,
       sats: gpsLive() ? nav.gps.sats : null,
       heading: imuLive() ? heading() : null,
+      imuOnline: imuLive(),
+      imuReady: !!(imuLive() && nav.imu.mission_ready),
+      imuPhase: nav.imu.phase || 'boot',
+      gpsOnline: gpsLive(),
+      gpsFix: gLive,
     };
   };
 
@@ -2590,4 +2609,1069 @@ let stopTimedDriveUI = () => {};
   window.addEventListener('keydown', e => { if (e.key === 'Escape' && modal.classList.contains('show')) close(); });
 
   writeFormConfig(uiConfig);
+})();
+
+// ==================== WAYPOINT MISSION (MAP + ROUTE STORE + AUTONOMOUS NAV) ====================
+(function () {
+  const DRAFT_KEY = 'spartan_waypoints_v1';
+  const ROUTES_CACHE_KEY = 'spartan_routes_v1';
+  const EARTH_R_M = 6371000.0;
+  const METERS_PER_DEG = 111320.0;
+
+  const $ = id => document.getElementById(id);
+  const modal = $('waypointModal');
+  const headerBtn = $('waypointBtn');
+  const closeBtn = $('wpClose');
+  const mapEl = $('wpMap');
+  const coordInput = $('wpCoordInput');
+  const addCoordBtn = $('wpAddCoordBtn');
+  const clickAddBtn = $('wpClickAddBtn');
+  const centerRoverBtn = $('wpCenterRoverBtn');
+  const addCurGpsBtn = $('wpAddCurGpsBtn');
+  const clearBtn = $('wpClearBtn');
+  const wpListEl = $('wpList');
+  const wpCountTxt = $('wpCountTxt');
+  const openGmapsRoute = $('wpOpenGmapsRoute');
+  const mapModeBadge = $('wpMapModeBadge');
+  const imuBadge = $('wpImuBadge');
+  const gpsBadge = $('wpGpsBadge');
+  const missionBadge = $('wpMissionBadge');
+  const hintEl = $('wpHint');
+
+  const routeSelect = $('wpRouteSelect');
+  const routeLoadBtn = $('wpRouteLoadBtn');
+  const routeSaveBtn = $('wpRouteSaveBtn');
+  const routeSaveAsBtn = $('wpRouteSaveAsBtn');
+  const routeDeleteBtn = $('wpRouteDeleteBtn');
+  const routeImportInput = $('wpRouteImportInput');
+  const exportJsonBtn = $('wpExportJsonBtn');
+  const exportGpxBtn = $('wpExportGpxBtn');
+
+  const radiusInput = $('wpRadiusInput');
+  const cruiseInput = $('wpCruiseInput');
+  const turnInput = $('wpTurnInput');
+  const beepCheck = $('wpBeepCheck');
+  const startBtn = $('wpStartBtn');
+  const stopBtn = $('wpStopBtn');
+
+  // ---- Pure math & coordinate parsers (also exported on window.__spartanWaypointUtils) ----
+  const toRad = d => (d * Math.PI) / 180;
+  const toDeg = r => (r * 180) / Math.PI;
+  const norm360 = d => ((d % 360) + 360) % 360;
+  const wrap180 = d => ((d + 180) % 360 + 360) % 360 - 180;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function haversineM(lat1, lon1, lat2, lon2) {
+    const p1 = toRad(lat1), p2 = toRad(lat2);
+    const dp = toRad(lat2 - lat1), dl = toRad(lon2 - lon1);
+    const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * (Math.sin(dl / 2) ** 2);
+    return EARTH_R_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function bearingDeg(lat1, lon1, lat2, lon2) {
+    const p1 = toRad(lat1), p2 = toRad(lat2), dl = toRad(lon2 - lon1);
+    const y = Math.sin(dl) * Math.cos(p2);
+    const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+    return norm360(toDeg(Math.atan2(y, x)));
+  }
+
+  function toMetricXY(lat, lon, anchor) {
+    const cosLat = Math.max(0.1, Math.cos(toRad(anchor.lat)));
+    return {
+      x: (lon - anchor.lon) * cosLat * METERS_PER_DEG,
+      y: (lat - anchor.lat) * METERS_PER_DEG,
+    };
+  }
+
+  function fromMetricXY(x, y, anchor) {
+    const cosLat = Math.max(0.1, Math.cos(toRad(anchor.lat)));
+    return {
+      lat: +(anchor.lat + y / METERS_PER_DEG).toFixed(7),
+      lon: +(anchor.lon + x / (cosLat * METERS_PER_DEG)).toFixed(7),
+    };
+  }
+
+  function parseWaypointInput(raw) {
+    const txt = String(raw || '').trim();
+    if (!txt) return { error: 'Enter coordinates (lat, lon) or paste a Google Maps URL.' };
+    if (/maps\.app\.goo\.gl|goo\.gl\/maps/i.test(txt)) {
+      return { error: 'Shortened Google Maps links cannot expand offline. Open it in browser and paste the full URL or lat, lon.' };
+    }
+    const patterns = [
+      /@(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/,
+      /[?&](?:q|ll|query|destination|sll|cp)=(-?\d+(?:\.\d+)?)(?:%2C|[,\s+])+(-?\d+(?:\.\d+)?)/i,
+      /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/,
+      /^\s*(-?\d+(?:\.\d+)?)\s*[,\s;]\s*(-?\d+(?:\.\d+)?)\s*$/,
+    ];
+    for (const pat of patterns) {
+      const m = txt.match(pat);
+      if (m) {
+        const lat = Number(m[1]), lon = Number(m[2]);
+        if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+          return { lat: +lat.toFixed(7), lon: +lon.toFixed(7) };
+        }
+      }
+    }
+    return { error: 'Could not find valid coordinates. Example: 17.05420, 74.26380 or Google Maps URL.' };
+  }
+
+  function parseGpxText(xmlText) {
+    const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error('Invalid GPX XML');
+    const nodes = [...doc.querySelectorAll('rtept, wpt, trkpt')];
+    const pts = [];
+    nodes.forEach((n, i) => {
+      const lat = Number(n.getAttribute('lat'));
+      const lon = Number(n.getAttribute('lon'));
+      if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+        const nameEl = n.querySelector('name');
+        const label = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : `WP${i + 1}`).slice(0, 40);
+        pts.push({ lat: +lat.toFixed(7), lon: +lon.toFixed(7), label, pass_through: false });
+      }
+    });
+    if (!pts.length) throw new Error('No <wpt>, <rtept>, or <trkpt> coordinates found in GPX');
+    const nameNode = doc.querySelector('rte > name, metadata > name, trk > name');
+    return {
+      name: nameNode && nameNode.textContent ? nameNode.textContent.trim().slice(0, 64) : '',
+      waypoints: pts.slice(0, 50),
+    };
+  }
+
+  function buildGpxText(name, wps) {
+    const esc = s => String(s).replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+    const wptTags = wps.map((w, i) =>
+      `  <wpt lat="${w.lat.toFixed(7)}" lon="${w.lon.toFixed(7)}"><name>${esc(w.label || `WP${i + 1}`)}</name></wpt>`
+    ).join('\n');
+    const rtePts = wps.map((w, i) =>
+      `    <rtept lat="${w.lat.toFixed(7)}" lon="${w.lon.toFixed(7)}"><name>${esc(w.label || `WP${i + 1}`)}</name></rtept>`
+    ).join('\n');
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="SpartanRover">\n${wptTags}\n  <rte>\n    <name>${esc(name || 'Spartan Route')}</name>\n${rtePts}\n  </rte>\n</gpx>\n`;
+  }
+
+  window.__spartanWaypointUtils = { haversineM, bearingDeg, wrap180, toMetricXY, fromMetricXY, parseWaypointInput };
+
+  // ---- Waypoint & Route State ----
+  let waypoints = [];
+  let savedRoutes = [];
+  let currentRouteName = '';
+  let clickToAdd = true;
+
+  let missionActive = false;
+  let missionWpIdx = 0;
+  let simTimer = null;
+  let simPauseUntil = 0;
+  let lastMissionTelem = null;
+
+  function readSettings() {
+    return {
+      arrivalRadiusM: clamp(Number(radiusInput.value) || 2.5, 0.5, 25.0),
+      cruiseSpeed: clamp(Number(cruiseInput.value) || 0.6, 0.2, 1.0),
+      turnSpeed: clamp(Number(turnInput.value) || 0.6, 0.2, 1.0),
+      beepOnReach: !!beepCheck.checked,
+    };
+  }
+
+  function writeSettings(s) {
+    if (!s || typeof s !== 'object') return;
+    if (s.arrivalRadiusM != null) radiusInput.value = clamp(Number(s.arrivalRadiusM), 0.5, 25.0);
+    if (s.cruiseSpeed != null) cruiseInput.value = clamp(Number(s.cruiseSpeed), 0.2, 1.0).toFixed(2);
+    if (s.turnSpeed != null) turnInput.value = clamp(Number(s.turnSpeed), 0.2, 1.0).toFixed(2);
+    if (s.beepOnReach != null) beepCheck.checked = !!s.beepOnReach;
+  }
+
+  function saveDraft() {
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({
+        name: currentRouteName,
+        waypoints,
+        settings: readSettings(),
+      }));
+    } catch (e) {}
+  }
+
+  function loadDraft() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+      if (raw && Array.isArray(raw.waypoints)) {
+        waypoints = raw.waypoints.filter(w => w && Number.isFinite(+w.lat) && Number.isFinite(+w.lon)).map((w, i) => ({
+          lat: +Number(w.lat).toFixed(7),
+          lon: +Number(w.lon).toFixed(7),
+          label: String(w.label || `WP${i + 1}`).slice(0, 40),
+          pass_through: !!w.pass_through,
+        }));
+        currentRouteName = String(raw.name || '');
+        if (raw.settings) writeSettings(raw.settings);
+      }
+    } catch (e) {}
+    try {
+      const cached = JSON.parse(localStorage.getItem(ROUTES_CACHE_KEY) || '[]');
+      if (Array.isArray(cached)) savedRoutes = cached;
+    } catch (e) { savedRoutes = []; }
+  }
+
+  function saveRoutesCache() {
+    try { localStorage.setItem(ROUTES_CACHE_KEY, JSON.stringify(savedRoutes)); } catch (e) {}
+  }
+
+  function renderRouteSelect() {
+    const prev = currentRouteName;
+    routeSelect.innerHTML = '<option value="">(Unsaved Draft)</option>';
+    savedRoutes.forEach(r => {
+      const opt = document.createElement('option');
+      opt.value = r.name;
+      opt.textContent = `${r.name} (${(r.waypoints || []).length} pts)`;
+      routeSelect.appendChild(opt);
+    });
+    routeSelect.value = savedRoutes.some(r => r.name === prev) ? prev : '';
+  }
+
+  function getRoverPose() {
+    const snap = window.__spartanNav ? window.__spartanNav() : {};
+    const hasFix = !!(snap.gpsFix && snap.lat != null && snap.lon != null);
+    const lat = hasFix ? snap.lat : roverState.lat;
+    const lon = hasFix ? snap.lon : roverState.lon;
+    const hdg = snap.heading != null ? snap.heading : (window.__spartanSimHeading || 0);
+    return {
+      lat,
+      lon,
+      heading: hdg,
+      hasFix,
+      imuOnline: !!snap.imuOnline,
+      imuReady: !!snap.imuReady,
+      imuPhase: snap.imuPhase || 'boot',
+      gpsOnline: !!snap.gpsOnline,
+    };
+  }
+
+  // ---- Leaflet Map + Tile Fallback Chain (local -> online -> L.CRS.Simple metric grid) ----
+  let map = null;
+  let activeLayerPref = 'auto'; // 'auto' | 'osm' | 'satellite' | 'metric'
+  let activeRenderMode = 'metric'; // 'local' | 'osm' | 'satellite' | 'metric'
+  let tileErrorCount = 0;
+  let tileLoadCount = 0;
+  let fallbackTriggered = false;
+  let metricAnchor = { lat: roverState.lat, lon: roverState.lon };
+
+  let roverMarker = null;
+  let wpMarkers = [];
+  let routeLine = null;
+  let arrivalCircle = null;
+  let scaleCtrl = null;
+
+  function createMetricGridLayer() {
+    if (!window.L) return null;
+    const Grid = L.GridLayer.extend({
+      createTile: function (coords) {
+        const tile = document.createElement('canvas');
+        const size = this.getTileSize();
+        tile.width = size.x;
+        tile.height = size.y;
+        const ctx = tile.getContext('2d');
+        const light = document.documentElement.getAttribute('data-theme') === 'light';
+        ctx.fillStyle = light ? '#F8FAFC' : '#0B1117';
+        ctx.fillRect(0, 0, size.x, size.y);
+
+        // In L.CRS.Simple: 1 unit = 1 meter at zoom 0; scale = 2^z px per meter.
+        const pxPerM = Math.pow(2, coords.z);
+        const tileSpanM = size.x / pxPerM;
+        const originEastM = coords.x * tileSpanM;
+        const originNorthM = -coords.y * tileSpanM;
+
+        // Pick clean 1, 2, 5, 10, 20, 50, 100 m step so grid spacing stays ~40-90 px.
+        const rawStep = 64 / pxPerM;
+        const mag = Math.pow(10, Math.floor(Math.log10(Math.max(0.1, rawStep))));
+        const norm = rawStep / mag;
+        const stepM = (norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10) * mag;
+
+        ctx.strokeStyle = light ? 'rgba(148,163,184,0.35)' : 'rgba(51,65,85,0.45)';
+        ctx.lineWidth = 1;
+        ctx.font = '10px "IBM Plex Mono", monospace';
+        ctx.fillStyle = light ? '#64748B' : '#94A3B8';
+
+        const firstE = Math.floor(originEastM / stepM) * stepM;
+        for (let e = firstE; e <= originEastM + tileSpanM + 1e-6; e += stepM) {
+          const px = (e - originEastM) * pxPerM;
+          const isAxis = Math.abs(e) < 1e-4;
+          ctx.strokeStyle = isAxis ? 'rgba(0,151,157,0.55)' : (light ? 'rgba(148,163,184,0.32)' : 'rgba(51,65,85,0.45)');
+          ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, size.y); ctx.stroke();
+          if (px > 4 && px < size.x - 28 && coords.y === 0) {
+            ctx.fillText(`${Math.round(e)}mE`, px + 3, 12);
+          }
+        }
+        const firstN = Math.floor((originNorthM - tileSpanM) / stepM) * stepM;
+        for (let n = firstN; n <= originNorthM + 1e-6; n += stepM) {
+          const py = (originNorthM - n) * pxPerM;
+          const isAxis = Math.abs(n) < 1e-4;
+          ctx.strokeStyle = isAxis ? 'rgba(0,151,157,0.55)' : (light ? 'rgba(148,163,184,0.32)' : 'rgba(51,65,85,0.45)');
+          ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(size.x, py); ctx.stroke();
+          if (py > 12 && py < size.y - 6 && coords.x === 0) {
+            ctx.fillText(`${Math.round(n)}mN`, 4, py - 3);
+          }
+        }
+        return tile;
+      },
+    });
+    return new Grid({ tileSize: 256 });
+  }
+
+  function updateAnchor() {
+    if (waypoints.length > 0) {
+      metricAnchor = { lat: waypoints[0].lat, lon: waypoints[0].lon };
+    } else {
+      const pose = getRoverPose();
+      metricAnchor = { lat: pose.lat, lon: pose.lon };
+    }
+  }
+
+  function toMapLatLng(lat, lon) {
+    if (activeRenderMode === 'metric') {
+      const xy = toMetricXY(lat, lon, metricAnchor);
+      return L.latLng(xy.y, xy.x);
+    }
+    return L.latLng(lat, lon);
+  }
+
+  function fromMapLatLng(latlng) {
+    if (activeRenderMode === 'metric') {
+      return fromMetricXY(latlng.lng, latlng.lat, metricAnchor);
+    }
+    return { lat: +latlng.lat.toFixed(7), lon: +latlng.lng.toFixed(7) };
+  }
+
+  function updateModeBadge() {
+    const labels = {
+      local: 'Local Tiles',
+      osm: 'OSM Street',
+      satellite: 'Satellite',
+      metric: 'Metric Grid (Offline)',
+    };
+    mapModeBadge.textContent = labels[activeRenderMode] || activeRenderMode;
+  }
+
+  function mountMap(mode) {
+    if (!window.L) {
+      mapModeBadge.textContent = 'No Map Lib';
+      return;
+    }
+    if (map) {
+      map.remove();
+      map = null;
+      roverMarker = null;
+      wpMarkers = [];
+      routeLine = null;
+      arrivalCircle = null;
+      scaleCtrl = null;
+    }
+
+    activeRenderMode = mode;
+    tileErrorCount = 0;
+    tileLoadCount = 0;
+    fallbackTriggered = false;
+    updateAnchor();
+    updateModeBadge();
+
+    const pose = getRoverPose();
+    if (mode === 'metric') {
+      map = L.map(mapEl, {
+        crs: L.CRS.Simple,
+        minZoom: -3,
+        maxZoom: 6,
+        zoomControl: true,
+        attributionControl: false,
+      });
+      const grid = createMetricGridLayer();
+      if (grid) grid.addTo(map);
+      const centerXY = toMetricXY(pose.lat, pose.lon, metricAnchor);
+      map.setView([centerXY.y, centerXY.x], 2);
+      scaleCtrl = L.control.scale({ imperial: false, metric: true }).addTo(map);
+    } else {
+      map = L.map(mapEl, {
+        minZoom: 2,
+        maxZoom: 20,
+        zoomControl: true,
+        attributionControl: false,
+      });
+      map.setView([pose.lat, pose.lon], 18);
+      scaleCtrl = L.control.scale({ imperial: false, metric: true }).addTo(map);
+
+      const urlMap = {
+        local: '/tiles/{z}/{x}/{y}.png',
+        osm: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+        satellite: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      };
+      const layer = L.tileLayer(urlMap[mode] || urlMap.osm, {
+        maxNativeZoom: mode === 'satellite' ? 19 : 19,
+        maxZoom: 20,
+      });
+      layer.on('tileload', () => { tileLoadCount++; });
+      layer.on('tileerror', () => {
+        tileErrorCount++;
+        if (fallbackTriggered) return;
+        if (tileLoadCount === 0 && tileErrorCount >= 3) {
+          fallbackTriggered = true;
+          if (mode === 'local') {
+            mountMap(navigator.onLine ? 'osm' : 'metric');
+          } else {
+            mountMap('metric');
+          }
+        }
+      });
+      layer.addTo(map);
+    }
+
+    map.on('click', (e) => {
+      if (!clickToAdd) return;
+      const pt = fromMapLatLng(e.latlng);
+      addWaypoint(pt.lat, pt.lon);
+    });
+
+    syncMapOverlays();
+  }
+
+  function syncMapOverlays() {
+    if (!map || !window.L) return;
+    const pose = getRoverPose();
+
+    const roverSvg = `<svg width="26" height="26" viewBox="0 0 26 26" style="transform:rotate(${pose.heading}deg);transform-origin:center;">
+      <polygon points="13,2 21,22 13,17 5,22" fill="#00B5BC" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
+    </svg>`;
+    const rIcon = L.divIcon({ className: 'wp-rover-marker', html: roverSvg, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const rPos = toMapLatLng(pose.lat, pose.lon);
+    if (!roverMarker) {
+      roverMarker = L.marker(rPos, { icon: rIcon, zIndexOffset: 500 }).addTo(map);
+    } else {
+      roverMarker.setLatLng(rPos);
+      roverMarker.setIcon(rIcon);
+    }
+
+    wpMarkers.forEach(m => m.remove());
+    wpMarkers = [];
+
+    const activeIdx = missionActive ? missionWpIdx : 0;
+    const linePts = [rPos];
+    waypoints.forEach((wp, idx) => {
+      const pos = toMapLatLng(wp.lat, wp.lon);
+      linePts.push(pos);
+      const cls = [
+        'wp-pin-badge',
+        missionActive && idx < activeIdx ? 'reached' : '',
+        missionActive && idx === activeIdx ? 'active' : '',
+        wp.pass_through ? 'pass' : '',
+      ].filter(Boolean).join(' ');
+      const icon = L.divIcon({
+        className: 'wp-pin-icon',
+        html: `<div class="${cls}"><span>${idx + 1}</span></div>`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 24],
+      });
+      const marker = L.marker(pos, { icon, draggable: !missionActive }).addTo(map);
+      marker.bindTooltip(`${wp.label || `WP${idx + 1}`}${wp.pass_through ? ' (pass)' : ''}`);
+      marker.on('dragend', () => {
+        const next = fromMapLatLng(marker.getLatLng());
+        waypoints[idx].lat = next.lat;
+        waypoints[idx].lon = next.lon;
+        saveDraft();
+        renderAll();
+      });
+      wpMarkers.push(marker);
+    });
+
+    if (routeLine) routeLine.remove();
+    routeLine = L.polyline(linePts, { color: '#00B5BC', weight: 3, dashArray: '6, 6' }).addTo(map);
+
+    if (arrivalCircle) { arrivalCircle.remove(); arrivalCircle = null; }
+    if (waypoints[activeIdx]) {
+      const targetPos = toMapLatLng(waypoints[activeIdx].lat, waypoints[activeIdx].lon);
+      const radM = readSettings().arrivalRadiusM;
+      arrivalCircle = L.circle(targetPos, {
+        radius: radM,
+        color: '#F59E0B',
+        weight: 1.5,
+        fillColor: '#F59E0B',
+        fillOpacity: 0.14,
+      }).addTo(map);
+    }
+  }
+
+  function selectLayerPref(pref) {
+    activeLayerPref = pref;
+    document.querySelectorAll('[data-wp-layer]').forEach(b => b.classList.toggle('active', b.dataset.wpLayer === pref));
+    if (pref === 'auto') {
+      if (isSimMode && !isConnected) {
+        mountMap('metric');
+      } else {
+        mountMap('local');
+      }
+    } else {
+      mountMap(pref);
+    }
+  }
+
+  function addWaypoint(lat, lon, label = '', passThrough = false) {
+    if (waypoints.length >= 50) {
+      hintEl.textContent = 'Maximum 50 waypoints per route reached.';
+      return;
+    }
+    const prevEmpty = waypoints.length === 0;
+    const idx = waypoints.length + 1;
+    waypoints.push({
+      lat: +Number(lat).toFixed(7),
+      lon: +Number(lon).toFixed(7),
+      label: label ? String(label).slice(0, 40) : `WP${idx}`,
+      pass_through: !!passThrough,
+    });
+    if (prevEmpty && activeRenderMode === 'metric' && map) {
+      mountMap('metric');
+    }
+    saveDraft();
+    renderAll();
+  }
+
+  function renderList() {
+    wpCountTxt.textContent = String(waypoints.length);
+    const pose = getRoverPose();
+
+    if (!waypoints.length) {
+      wpListEl.innerHTML = '<div class="wp-empty">Click the map or paste a Google Maps URL / coordinates to add waypoints.</div>';
+      openGmapsRoute.classList.add('disabled');
+      openGmapsRoute.href = '#';
+      return;
+    }
+
+    const gPts = waypoints.map(w => `${w.lat.toFixed(6)},${w.lon.toFixed(6)}`);
+    openGmapsRoute.classList.remove('disabled');
+    openGmapsRoute.href = `https://www.google.com/maps/dir/${pose.lat.toFixed(6)},${pose.lon.toFixed(6)}/${gPts.join('/')}`;
+
+    wpListEl.innerHTML = waypoints.map((wp, idx) => {
+      const prev = idx === 0 ? pose : waypoints[idx - 1];
+      const legM = haversineM(prev.lat, prev.lon, wp.lat, wp.lon);
+      const legTxt = legM >= 1000 ? `${(legM / 1000).toFixed(2)} km` : `${legM.toFixed(1)} m`;
+      const cls = [
+        'wp-item',
+        missionActive && idx === missionWpIdx ? 'active' : '',
+        missionActive && idx < missionWpIdx ? 'reached' : '',
+      ].filter(Boolean).join(' ');
+      const gUrl = `https://maps.google.com/?q=${wp.lat.toFixed(6)},${wp.lon.toFixed(6)}`;
+      return `<div class="${cls}" data-wp-idx="${idx}">
+        <span class="wp-item-idx">${idx + 1}</span>
+        <div class="wp-item-info">
+          <span class="wp-item-coords">${wp.lat.toFixed(6)}, ${wp.lon.toFixed(6)}</span>
+          <span class="wp-item-meta">${wp.label || `WP${idx + 1}`} · leg ${legTxt}</span>
+        </div>
+        <label class="wp-pass-lbl" title="Pass through without stopping">
+          <input type="checkbox" class="wp-pass-chk" ${wp.pass_through ? 'checked' : ''} ${missionActive ? 'disabled' : ''}/>Pass
+        </label>
+        <div class="wp-item-btns">
+          <a class="wp-mini-btn" href="${gUrl}" target="_blank" rel="noopener" title="Open in Google Maps">↗</a>
+          <button type="button" class="wp-mini-btn wp-up" title="Move up" ${missionActive || idx === 0 ? 'disabled' : ''}>▲</button>
+          <button type="button" class="wp-mini-btn wp-dn" title="Move down" ${missionActive || idx === waypoints.length - 1 ? 'disabled' : ''}>▼</button>
+          <button type="button" class="wp-mini-btn del wp-del" title="Remove" ${missionActive ? 'disabled' : ''}>×</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderTelemetry() {
+    const pose = getRoverPose();
+    imuBadge.textContent = pose.imuReady ? 'IMU: Ready' : (pose.imuOnline ? `IMU: ${pose.imuPhase}` : 'IMU: Offline');
+    imuBadge.className = 'ctrl-badge ' + (pose.imuReady ? 'saved' : (pose.imuOnline ? 'session' : ''));
+    gpsBadge.textContent = pose.hasFix ? 'GPS: FIX' : (pose.gpsOnline ? 'GPS: No Fix' : 'GPS: Offline');
+    gpsBadge.className = 'ctrl-badge ' + (pose.hasFix ? 'saved' : (pose.gpsOnline ? 'session' : ''));
+
+    $('wpCurGpsTxt').textContent = `${pose.lat.toFixed(5)}, ${pose.lon.toFixed(5)}`;
+    const activeIdx = missionActive ? missionWpIdx : 0;
+    const wp = waypoints[activeIdx];
+
+    if (missionActive && lastMissionTelem) {
+      const t = lastMissionTelem;
+      $('wpTargetTxt').textContent = wp ? `WP${activeIdx + 1}: ${wp.lat.toFixed(5)}, ${wp.lon.toFixed(5)}` : '--';
+      $('wpDistTxt').textContent = t.dist_m != null ? `${Number(t.dist_m).toFixed(1)} m` : '-- m';
+      $('wpBearingTxt').textContent = t.target_bearing != null ? `${Math.round(t.target_bearing)}°` : '--°';
+      $('wpHeadingTxt').textContent = t.heading_deg != null ? `${Math.round(t.heading_deg)}°` : `${Math.round(pose.heading)}°`;
+      const err = t.heading_error != null ? Math.round(t.heading_error) : 0;
+      $('wpErrTxt').textContent = `${err > 0 ? '+' : ''}${err}°`;
+      $('wpActionTxt').textContent = t.action || 'NAV';
+      $('wpPwmTxt').textContent = `${t.pwm_l ?? 0} / ${t.pwm_r ?? 0}`;
+    } else if (wp) {
+      const dist = haversineM(pose.lat, pose.lon, wp.lat, wp.lon);
+      const brg = bearingDeg(pose.lat, pose.lon, wp.lat, wp.lon);
+      const err = Math.round(wrap180(brg - pose.heading));
+      $('wpTargetTxt').textContent = `WP${activeIdx + 1}: ${wp.lat.toFixed(5)}, ${wp.lon.toFixed(5)}`;
+      $('wpDistTxt').textContent = `${dist.toFixed(1)} m`;
+      $('wpBearingTxt').textContent = `${Math.round(brg)}°`;
+      $('wpHeadingTxt').textContent = `${Math.round(pose.heading)}°`;
+      $('wpErrTxt').textContent = `${err > 0 ? '+' : ''}${err}°`;
+      $('wpActionTxt').textContent = 'READY';
+      $('wpPwmTxt').textContent = '0 / 0';
+    } else {
+      $('wpTargetTxt').textContent = '--';
+      $('wpDistTxt').textContent = '-- m';
+      $('wpBearingTxt').textContent = '--°';
+      $('wpHeadingTxt').textContent = `${Math.round(pose.heading)}°`;
+      $('wpErrTxt').textContent = '--°';
+      $('wpActionTxt').textContent = 'IDLE';
+      $('wpPwmTxt').textContent = '0 / 0';
+    }
+
+    startBtn.disabled = missionActive || waypoints.length === 0;
+    stopBtn.disabled = !missionActive;
+    headerBtn.classList.toggle('running', missionActive);
+    headerBtn.textContent = missionActive ? `📍 WP ${Math.min(missionWpIdx + 1, waypoints.length)}/${waypoints.length}` : '📍 Waypoint';
+    missionBadge.textContent = missionActive ? `RUNNING (${missionWpIdx + 1}/${waypoints.length})` : 'IDLE';
+    missionBadge.className = 'ctrl-badge ' + (missionActive ? 'saved' : '');
+  }
+
+  function renderAll() {
+    renderRouteSelect();
+    renderList();
+    renderTelemetry();
+    syncMapOverlays();
+  }
+
+  // ---- Waypoint List Row Actions ----
+  wpListEl.addEventListener('click', (e) => {
+    const row = e.target.closest('.wp-item');
+    if (!row) return;
+    const idx = Number(row.dataset.wpIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= waypoints.length) return;
+    if (e.target.closest('.wp-del')) {
+      waypoints.splice(idx, 1);
+      saveDraft(); renderAll();
+    } else if (e.target.closest('.wp-up') && idx > 0) {
+      [waypoints[idx - 1], waypoints[idx]] = [waypoints[idx], waypoints[idx - 1]];
+      saveDraft(); renderAll();
+    } else if (e.target.closest('.wp-dn') && idx < waypoints.length - 1) {
+      [waypoints[idx + 1], waypoints[idx]] = [waypoints[idx], waypoints[idx + 1]];
+      saveDraft(); renderAll();
+    }
+  });
+
+  wpListEl.addEventListener('change', (e) => {
+    if (!e.target.classList.contains('wp-pass-chk')) return;
+    const row = e.target.closest('.wp-item');
+    if (!row) return;
+    const idx = Number(row.dataset.wpIdx);
+    if (waypoints[idx]) {
+      waypoints[idx].pass_through = !!e.target.checked;
+      saveDraft();
+      syncMapOverlays();
+    }
+  });
+
+  // ---- Coordinate / Google Maps URL Input ----
+  function addFromInput() {
+    const res = parseWaypointInput(coordInput.value);
+    if (res.error) {
+      hintEl.textContent = res.error;
+      return;
+    }
+    addWaypoint(res.lat, res.lon);
+    coordInput.value = '';
+    hintEl.textContent = `Added WP${waypoints.length}: ${res.lat.toFixed(6)}, ${res.lon.toFixed(6)}`;
+    if (map) map.panTo(toMapLatLng(res.lat, res.lon));
+  }
+  addCoordBtn.addEventListener('click', addFromInput);
+  coordInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') addFromInput(); });
+
+  clickAddBtn.addEventListener('click', () => {
+    clickToAdd = !clickToAdd;
+    clickAddBtn.classList.toggle('active', clickToAdd);
+    clickAddBtn.textContent = clickToAdd ? '📌 Click Map: ON' : '📌 Click Map: OFF';
+  });
+
+  centerRoverBtn.addEventListener('click', () => {
+    if (!map) return;
+    const pose = getRoverPose();
+    map.panTo(toMapLatLng(pose.lat, pose.lon));
+  });
+
+  addCurGpsBtn.addEventListener('click', () => {
+    const pose = getRoverPose();
+    addWaypoint(pose.lat, pose.lon);
+    hintEl.textContent = `Added current position (${pose.lat.toFixed(6)}, ${pose.lon.toFixed(6)})`;
+  });
+
+  clearBtn.addEventListener('click', () => {
+    if (missionActive) return;
+    waypoints = [];
+    currentRouteName = '';
+    saveDraft();
+    renderAll();
+    hintEl.textContent = 'Route cleared.';
+  });
+
+  document.querySelectorAll('[data-wp-layer]').forEach(btn => {
+    btn.addEventListener('click', () => selectLayerPref(btn.dataset.wpLayer));
+  });
+
+  [radiusInput, cruiseInput, turnInput, beepCheck].forEach(el => {
+    el.addEventListener('change', () => { saveDraft(); syncMapOverlays(); renderTelemetry(); });
+  });
+
+  // ---- Route Persistence (Rover routes.json + localStorage cache) ----
+  function saveRouteWithName(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    if (!waypoints.length) {
+      hintEl.textContent = 'Add at least 1 waypoint before saving a route.';
+      return;
+    }
+    const settings = readSettings();
+    currentRouteName = clean;
+    saveDraft();
+    if (isConnected) {
+      socket.emit('route_save', { name: clean, waypoints, settings });
+      hintEl.textContent = `Saving route "${clean}" to UNO Q…`;
+    } else {
+      const idx = savedRoutes.findIndex(r => r.name === clean);
+      const entry = { name: clean, updated_at: Date.now() / 1000, waypoints: JSON.parse(JSON.stringify(waypoints)), settings };
+      if (idx >= 0) savedRoutes[idx] = entry; else savedRoutes.unshift(entry);
+      saveRoutesCache();
+      renderRouteSelect();
+      hintEl.textContent = `Saved "${clean}" to local cache (offline). Will sync when connected.`;
+    }
+  }
+
+  routeSaveBtn.addEventListener('click', () => {
+    const target = currentRouteName || routeSelect.value || window.prompt('Route name:', `Field Route ${savedRoutes.length + 1}`);
+    if (target) saveRouteWithName(target);
+  });
+
+  routeSaveAsBtn.addEventListener('click', () => {
+    const target = window.prompt('Save route as:', currentRouteName || `Field Route ${savedRoutes.length + 1}`);
+    if (target) saveRouteWithName(target);
+  });
+
+  routeLoadBtn.addEventListener('click', () => {
+    if (missionActive) { hintEl.textContent = 'Stop active mission before loading another route.'; return; }
+    const name = routeSelect.value;
+    if (!name) return;
+    const found = savedRoutes.find(r => r.name === name);
+    if (found) {
+      currentRouteName = found.name;
+      waypoints = JSON.parse(JSON.stringify(found.waypoints || []));
+      if (found.settings) writeSettings(found.settings);
+      saveDraft();
+      if (activeRenderMode === 'metric') mountMap('metric');
+      renderAll();
+      if (map && waypoints[0]) map.panTo(toMapLatLng(waypoints[0].lat, waypoints[0].lon));
+      hintEl.textContent = `Loaded route "${found.name}" (${waypoints.length} points).`;
+    } else if (isConnected) {
+      socket.emit('route_load', { name });
+    }
+  });
+
+  routeDeleteBtn.addEventListener('click', () => {
+    const name = routeSelect.value || currentRouteName;
+    if (!name) return;
+    if (isConnected) {
+      socket.emit('route_delete', { name });
+    } else {
+      savedRoutes = savedRoutes.filter(r => r.name !== name);
+      if (currentRouteName === name) currentRouteName = '';
+      saveRoutesCache();
+      renderRouteSelect();
+      hintEl.textContent = `Deleted "${name}" from local cache.`;
+    }
+  });
+
+  // ---- JSON & GPX Import / Export ----
+  function downloadTextFile(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  exportJsonBtn.addEventListener('click', () => {
+    if (!waypoints.length) { hintEl.textContent = 'No waypoints to export.'; return; }
+    const name = currentRouteName || 'spartan_route';
+    const payload = JSON.stringify({ name, waypoints, settings: readSettings() }, null, 2);
+    downloadTextFile(`${name.replace(/[^a-z0-9_-]+/gi, '_')}.json`, payload, 'application/json');
+    hintEl.textContent = `Exported ${waypoints.length} waypoints as JSON.`;
+  });
+
+  exportGpxBtn.addEventListener('click', () => {
+    if (!waypoints.length) { hintEl.textContent = 'No waypoints to export.'; return; }
+    const name = currentRouteName || 'spartan_route';
+    downloadTextFile(`${name.replace(/[^a-z0-9_-]+/gi, '_')}.gpx`, buildGpxText(name, waypoints), 'application/gpx+xml');
+    hintEl.textContent = `Exported ${waypoints.length} waypoints as GPX.`;
+  });
+
+  routeImportInput.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (file.name.toLowerCase().endsWith('.gpx') || text.trim().startsWith('<')) {
+        const parsed = parseGpxText(text);
+        waypoints = parsed.waypoints;
+        currentRouteName = parsed.name || file.name.replace(/\.gpx$/i, '');
+      } else {
+        const data = JSON.parse(text);
+        const list = Array.isArray(data) ? data : (data.waypoints || []);
+        if (!Array.isArray(list) || !list.length) throw new Error('No waypoints array found in JSON');
+        waypoints = list.slice(0, 50).map((w, i) => ({
+          lat: +Number(w.lat).toFixed(7),
+          lon: +Number(w.lon).toFixed(7),
+          label: String(w.label || `WP${i + 1}`).slice(0, 40),
+          pass_through: !!w.pass_through,
+        }));
+        currentRouteName = String(data.name || file.name.replace(/\.json$/i, ''));
+        if (data.settings) writeSettings(data.settings);
+      }
+      saveDraft();
+      if (activeRenderMode === 'metric') mountMap('metric');
+      renderAll();
+      if (map && waypoints[0]) map.panTo(toMapLatLng(waypoints[0].lat, waypoints[0].lon));
+      hintEl.textContent = `Imported ${waypoints.length} waypoints from ${file.name}.`;
+    } catch (err) {
+      hintEl.textContent = `Import failed: ${err.message}`;
+    }
+  });
+
+  // ---- Socket Sync (Rover wins on connect) ----
+  socket.on('connect', () => {
+    socket.emit('route_list', {});
+  });
+  socket.on('route_list_result', (res) => {
+    if (!res || !res.ok || !Array.isArray(res.routes)) return;
+    savedRoutes = res.routes;
+    saveRoutesCache();
+    renderRouteSelect();
+  });
+  socket.on('route_save_result', (res) => {
+    if (!res) return;
+    hintEl.textContent = res.ok ? `Saved "${res.route.name}" on UNO Q.` : `Save failed: ${res.error}`;
+  });
+  socket.on('route_load_result', (res) => {
+    if (!res || !res.ok || !res.route) return;
+    currentRouteName = res.route.name;
+    waypoints = res.route.waypoints || [];
+    if (res.route.settings) writeSettings(res.route.settings);
+    saveDraft();
+    renderAll();
+  });
+  socket.on('route_delete_result', (res) => {
+    if (res && res.ok) {
+      if (currentRouteName === res.name) currentRouteName = '';
+      hintEl.textContent = `Deleted "${res.name}" from UNO Q.`;
+    }
+  });
+
+  // ---- Mission Execution (Hardware via main.py OR Sim Mode locally) ----
+  function stepSimMission() {
+    if (!missionActive || isConnected || !isSimMode) {
+      stopSimWaypointMission(true);
+      return;
+    }
+    const now = Date.now();
+    if (now < simPauseUntil) return;
+
+    const pose = getRoverPose();
+    const wp = waypoints[missionWpIdx];
+    if (!wp) {
+      stopSimWaypointMission(false);
+      return;
+    }
+
+    const cfg = readSettings();
+    const dist = haversineM(pose.lat, pose.lon, wp.lat, wp.lon);
+    const brg = bearingDeg(pose.lat, pose.lon, wp.lat, wp.lon);
+    const err = wrap180(brg - pose.heading);
+
+    if (dist <= cfg.arrivalRadiusM) {
+      const isLast = missionWpIdx >= waypoints.length - 1;
+      const passThrough = !!wp.pass_through && !isLast;
+      if (cfg.beepOnReach) {
+        setBuzzer(true, true);
+        setTimeout(() => setBuzzer(false, true), 160);
+      }
+      if (passThrough) {
+        missionWpIdx += 1;
+        logSerial(`Sim WP ${missionWpIdx}/${waypoints.length} passed through`);
+        renderAll();
+        return;
+      }
+      roverState.vy = 0; roverState.vx = 0; roverState.rpmL = 0; roverState.rpmR = 0;
+      roverState.dir = 'STOP';
+      if (isLast) {
+        lastMissionTelem = { dist_m: dist, target_bearing: brg, heading_deg: pose.heading, heading_error: err, action: 'COMPLETED', pwm_l: 0, pwm_r: 0 };
+        stopSimWaypointMission(true);
+        document.getElementById('roverStateTxt').textContent = 'Standby';
+        document.getElementById('roverVecTxt').textContent = 'WP Complete';
+        hintEl.textContent = `Sim Waypoint Mission complete! (${waypoints.length} waypoints reached)`;
+        logSerial('Sim Waypoint Mission complete!');
+        renderAll();
+        return;
+      }
+      missionWpIdx += 1;
+      simPauseUntil = now + 900;
+      lastMissionTelem = { dist_m: dist, target_bearing: brg, heading_deg: pose.heading, heading_error: err, action: 'ARRIVED', pwm_l: 0, pwm_r: 0 };
+      hintEl.textContent = `Reached WP${missionWpIdx}; advancing to WP${missionWpIdx + 1}…`;
+      renderAll();
+      return;
+    }
+
+    let lin = 0, ang = 0, action = 'DRIVE';
+    if (Math.abs(err) > 35) {
+      ang = err > 0 ? -cfg.turnSpeed : cfg.turnSpeed;
+      action = err > 0 ? 'TURN_RIGHT' : 'TURN_LEFT';
+    } else {
+      ang = clamp(-err / 35.0, -0.75, 0.75);
+      const turnFactor = 1.0 - 0.35 * Math.min(1.0, Math.abs(err) / 35.0);
+      const distFactor = dist < Math.max(cfg.arrivalRadiusM * 2.0, 4.0) ? 0.75 : 1.0;
+      lin = clamp(cfg.cruiseSpeed * turnFactor * distFactor, 0.15, 1.0);
+      action = Math.abs(err) <= 5 ? 'DRIVE' : (err > 0 ? 'STEER_RIGHT' : 'STEER_LEFT');
+    }
+
+    const [pwmL, pwmR] = computeWheelPwms(lin, ang);
+    roverState.vy = lin;
+    roverState.vx = -ang;
+    roverState.rpmL = Math.round(pwmL * 1.3);
+    roverState.rpmR = Math.round(pwmR * 1.3);
+    roverState.dir = action;
+    document.getElementById('roverStateTxt').textContent = `WP ${missionWpIdx + 1}/${waypoints.length}`;
+    document.getElementById('roverVecTxt').textContent = `${action} (${dist.toFixed(1)}m)`;
+
+    lastMissionTelem = {
+      dist_m: dist,
+      target_bearing: brg,
+      heading_deg: pose.heading,
+      heading_error: err,
+      action,
+      pwm_l: pwmL,
+      pwm_r: pwmR,
+    };
+    renderTelemetry();
+    syncMapOverlays();
+  }
+
+  stopSimWaypointMission = (silent = false) => {
+    const wasActive = missionActive && !isConnected;
+    if (simTimer) { clearInterval(simTimer); simTimer = null; }
+    if (wasActive || !isConnected) {
+      missionActive = false;
+      if (wasActive) {
+        roverState.vy = 0; roverState.vx = 0; roverState.rpmL = 0; roverState.rpmR = 0; roverState.dir = 'STOP';
+        document.getElementById('roverStateTxt').textContent = 'Standby';
+        document.getElementById('roverVecTxt').textContent = 'Idle';
+        if (!silent) {
+          hintEl.textContent = 'Sim Waypoint Mission stopped.';
+          logSerial('Sim Waypoint Mission stopped');
+        }
+        renderAll();
+      }
+    }
+  };
+
+  handleRemoteWaypointState = (st) => {
+    if (!st) return;
+    missionActive = !!st.active;
+    if (st.wp_idx != null) missionWpIdx = st.wp_idx | 0;
+    lastMissionTelem = st;
+
+    if (st.active) {
+      const pwmL = st.pwm_l || 0, pwmR = st.pwm_r || 0;
+      roverState.rpmL = Math.round(pwmL * 1.3);
+      roverState.rpmR = Math.round(pwmR * 1.3);
+      document.getElementById('roverStateTxt').textContent = `WP ${missionWpIdx + 1}/${st.total_wps || waypoints.length}`;
+      document.getElementById('roverVecTxt').textContent = `${st.action || 'NAV'} (${Number(st.dist_m || 0).toFixed(1)}m)`;
+      hintEl.textContent = `Navigating to WP${missionWpIdx + 1}/${st.total_wps || waypoints.length} — ${Number(st.dist_m || 0).toFixed(1)} m remaining.`;
+    } else {
+      roverState.rpmL = 0; roverState.rpmR = 0;
+      document.getElementById('roverStateTxt').textContent = 'Standby';
+      document.getElementById('roverVecTxt').textContent = 'Idle';
+      if (st.status === 'completed') hintEl.textContent = 'Waypoint mission complete!';
+      else if (st.status === 'blocked' || st.status === 'error') hintEl.textContent = `Mission blocked/aborted: ${st.error || 'unknown'}`;
+      else if (st.status === 'stopped') hintEl.textContent = 'Waypoint mission stopped.';
+    }
+    renderAll();
+  };
+
+  startBtn.addEventListener('click', () => {
+    if (!requireActiveHardware()) return;
+    if (!waypoints.length) { hintEl.textContent = 'Add at least 1 waypoint first.'; return; }
+    if (roverAutoActive) setRoverAuto(false);
+    stopTimedDriveUI(true);
+
+    const settings = readSettings();
+    if (isConnected) {
+      const pose = getRoverPose();
+      if (!pose.imuReady) {
+        hintEl.textContent = 'IMU calibration not ready yet — wait for Ready status.';
+        return;
+      }
+      if (!pose.hasFix) {
+        hintEl.textContent = 'Waiting for valid GPS fix before starting mission.';
+        return;
+      }
+      missionWpIdx = 0;
+      lastMissionTelem = null;
+      socket.emit('waypoint_mission', { action: 'start', waypoints, settings });
+      hintEl.textContent = 'Starting hardware waypoint mission…';
+    } else {
+      missionActive = true;
+      missionWpIdx = 0;
+      simPauseUntil = 0;
+      lastMissionTelem = null;
+      clearInterval(simTimer);
+      simTimer = setInterval(stepSimMission, 100);
+      hintEl.textContent = `Sim Waypoint Mission started (${waypoints.length} points).`;
+      logSerial(`Sim Waypoint Mission started (${waypoints.length} points)`);
+      renderAll();
+    }
+  });
+
+  stopBtn.addEventListener('click', () => {
+    if (isConnected) {
+      socket.emit('waypoint_mission', { action: 'stop' });
+    } else {
+      stopSimWaypointMission(false);
+    }
+  });
+
+  // ---- Modal Open / Close + Periodic UI Refresh ----
+  const isOpen = () => modal.classList.contains('show');
+  const open = () => {
+    modal.classList.add('show');
+    modal.setAttribute('aria-hidden', 'false');
+    headerBtn.classList.add('active');
+    if (isConnected) socket.emit('route_list', {});
+    requestAnimationFrame(() => {
+      if (!map) selectLayerPref(activeLayerPref);
+      else map.invalidateSize();
+      renderAll();
+    });
+  };
+  const close = () => {
+    modal.classList.remove('show');
+    modal.setAttribute('aria-hidden', 'true');
+    headerBtn.classList.remove('active');
+  };
+
+  headerBtn.addEventListener('click', open);
+  closeBtn.addEventListener('click', close);
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen()) close(); });
+  window.addEventListener('resize', () => { if (isOpen() && map) map.invalidateSize(); });
+  new MutationObserver(() => {
+    if (isOpen() && activeRenderMode === 'metric') mountMap('metric');
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+  setInterval(() => {
+    if (isOpen() && !missionActive) {
+      renderTelemetry();
+      syncMapOverlays();
+    }
+  }, 400);
+
+  loadDraft();
+  renderAll();
 })();

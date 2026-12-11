@@ -1454,3 +1454,273 @@
       .ctrl-grid { grid-template-columns: minmax(0, 1fr); }
     }
     .nav-map-link.disabled { pointer-events: none; opacity: .45; }
+
+    /* ---- Waypoint Mission Modal & Header Button ---- */
+    .wp-header-btn.running {
+      border-color: var(--status-green);
+      color: var(--status-green);
+      background: rgba(16, 185, 129, 0.14);
+      animation: resFlash 1s infinite alternate;
+    }
+    .wp-card { width: min(1160px, 100%); display: flex; flex-direction: column; gap: 10px; }
+    .wp-route-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      background: var(--bg-panel-sub);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 7px 10px;
+    }
+    .wp-route-select-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      flex: 1 1 210px;
+      min-width: 170px;
+    }
+    .wp-route-select { flex: 1; min-width: 130px; }
+    .wp-import-lbl { cursor: pointer; display: inline-flex; align-items: center; }
+
+    .wp-layout {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 12px;
+      min-height: 0;
+    }
+    .wp-map-col {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .wp-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .wp-layer-tabs {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      background: var(--bg-panel-sub);
+    }
+    .wp-layer-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      font: 600 11px 'IBM Plex Sans', sans-serif;
+      padding: 4px 9px;
+      border-radius: 4px;
+    }
+    .wp-layer-btn.active {
+      background: var(--bg-brick);
+      color: var(--arduino-teal-bright);
+      box-shadow: 0 0 0 1px var(--border-color);
+    }
+    .wp-map-mode-badge {
+      margin-left: auto;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 99px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-panel-sub);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .wp-map-wrap {
+      position: relative;
+      height: 410px;
+      min-height: 290px;
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--bg-viewport);
+    }
+    .wp-map {
+      width: 100%;
+      height: 100%;
+      background: var(--bg-panel-sub);
+    }
+    .wp-coord-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .wp-coord-input {
+      flex: 1;
+      text-align: left !important;
+      user-select: text;
+    }
+
+    .wp-side-col {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+    .wp-box {
+      flex: none !important;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .wp-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .wp-box-head .res-chart-title { margin-bottom: 0; }
+    .wp-box-head-actions { display: flex; gap: 6px; align-items: center; }
+    .wp-gmaps-route { text-decoration: none; }
+    .wp-gmaps-route.disabled { pointer-events: none; opacity: 0.45; }
+
+    .wp-list {
+      max-height: 168px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-right: 2px;
+    }
+    .wp-empty {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      text-align: center;
+      padding: 16px 8px;
+      border: 1px dashed var(--border-color);
+      border-radius: 6px;
+    }
+    .wp-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      background: var(--bg-brick);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+    }
+    .wp-item.active {
+      border-color: var(--arduino-teal);
+      background: var(--arduino-teal-dim);
+    }
+    .wp-item.reached {
+      border-color: var(--status-green);
+      opacity: 0.72;
+    }
+    .wp-item-idx {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: var(--arduino-teal);
+      color: #fff;
+      font-weight: 700;
+      font-size: 10.5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .wp-item.reached .wp-item-idx { background: var(--status-green); }
+    .wp-item-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .wp-item-coords {
+      color: var(--text-main);
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wp-item-meta { color: var(--text-muted); font-size: 10px; }
+    .wp-pass-lbl {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 10px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .wp-pass-lbl input { accent-color: var(--arduino-teal); cursor: pointer; }
+    .wp-item-btns { display: flex; gap: 3px; flex-shrink: 0; }
+    .wp-mini-btn {
+      border: 1px solid var(--border-color);
+      background: var(--bg-panel-sub);
+      color: var(--text-secondary);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-size: 10.5px;
+      cursor: pointer;
+      text-decoration: none;
+      line-height: 1.2;
+    }
+    .wp-mini-btn:hover { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); }
+    .wp-mini-btn.del:hover { border-color: var(--status-red); color: var(--status-red); }
+
+    .wp-telem-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 10px;
+    }
+    .wp-telem-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .wp-telem-item strong { color: var(--text-main); font-weight: 600; text-align: right; }
+
+    .wp-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: auto;
+    }
+    .wp-start-btn { flex: 1; padding: 9px 14px; font-size: 12.5px; }
+    .wp-stop-btn { padding: 9px 14px; font-size: 12.5px; }
+    .wp-start-btn:disabled, .wp-stop-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Custom Leaflet Markers */
+    .wp-pin-icon { background: transparent; border: 0; }
+    .wp-pin-badge {
+      width: 24px;
+      height: 24px;
+      border-radius: 50% 50% 50% 0;
+      transform: rotate(-45deg);
+      background: var(--arduino-teal);
+      border: 2px solid #FFFFFF;
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .wp-pin-badge > span { transform: rotate(45deg); }
+    .wp-pin-badge.active { background: #F59E0B; }
+    .wp-pin-badge.reached { background: #10B981; }
+    .wp-pin-badge.pass { border-style: dashed; }
+    .wp-rover-marker { background: transparent; border: 0; }
+
+    @media (max-width: 920px) {
+      .wp-layout { grid-template-columns: minmax(0, 1fr); }
+      .wp-map-wrap { height: 290px; min-height: 240px; }
+    }

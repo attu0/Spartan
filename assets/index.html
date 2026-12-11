@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="libs/leaflet/leaflet.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -22,6 +23,7 @@
       </div>
 
       <div class="conn-group">
+        <button class="btn-secondary wp-header-btn" id="waypointBtn" title="Plan &amp; start autonomous GPS + IMU waypoint mission">📍 Waypoint</button>
         <div class="mission-pill" id="missionPill" title="IMU calibration &amp; mission readiness"><span class="ldot"></span><span id="missionTxt">IMU: Standby</span></div>
         <div class="link-pill" id="linkPill"><span class="ldot"></span><span id="linkTxt">Connecting…</span></div>
         <button class="btn-primary" id="connectBtn">Reconnect</button>
@@ -622,7 +624,123 @@
     </div>
   </div>
 
+  <!-- WAYPOINT MISSION MODAL (MAP + ROUTE STORE + GPS/IMU AUTONOMOUS DRIVE) -->
+  <div class="res-modal" id="waypointModal" aria-hidden="true">
+    <div class="res-card wp-card" role="dialog" aria-label="Waypoint mission planner">
+      <div class="res-head">
+        <span class="res-title">Waypoint Mission · GPS + IMU</span>
+        <span class="ctrl-badge" id="wpImuBadge">IMU: --</span>
+        <span class="ctrl-badge" id="wpGpsBadge">GPS: --</span>
+        <span class="ctrl-badge" id="wpMissionBadge">IDLE</span>
+        <button class="res-close" id="wpClose" title="Close">×</button>
+      </div>
+
+      <!-- Route Management Bar (Rover routes.json + localStorage cache + JSON/GPX Import/Export) -->
+      <div class="wp-route-bar">
+        <label class="wp-route-select-wrap">
+          <span>Route:</span>
+          <select class="ctrl-select wp-route-select" id="wpRouteSelect">
+            <option value="">(Unsaved Draft)</option>
+          </select>
+        </label>
+        <button type="button" class="btn-secondary" id="wpRouteLoadBtn" title="Load selected route">Load</button>
+        <button type="button" class="btn-secondary" id="wpRouteSaveBtn" title="Save route to rover &amp; local cache">💾 Save</button>
+        <button type="button" class="btn-secondary" id="wpRouteSaveAsBtn" title="Save route under a new name">Save As</button>
+        <button type="button" class="btn-secondary" id="wpRouteDeleteBtn" title="Delete selected route">🗑 Delete</button>
+        <label class="btn-secondary wp-import-lbl" title="Import JSON or GPX route file">
+          📥 Import<input type="file" id="wpRouteImportInput" accept=".json,.gpx,application/json,application/gpx+xml" style="display:none;" />
+        </label>
+        <button type="button" class="btn-secondary" id="wpExportJsonBtn" title="Export current route as JSON">📤 JSON</button>
+        <button type="button" class="btn-secondary" id="wpExportGpxBtn" title="Export current route as GPX">📤 GPX</button>
+      </div>
+
+      <div class="wp-layout">
+        <!-- LEFT COLUMN: INTERACTIVE MAP + FALLBACK METRIC GRID + URL/COORD INPUT -->
+        <div class="wp-map-col">
+          <div class="wp-toolbar">
+            <div class="wp-layer-tabs" role="group" aria-label="Map layer mode">
+              <button type="button" class="wp-layer-btn active" data-wp-layer="auto" title="Auto fallback: Local Cache -> Online Tiles -> Offline Metric Grid">Auto</button>
+              <button type="button" class="wp-layer-btn" data-wp-layer="osm" title="Street map tiles (OSM)">Street</button>
+              <button type="button" class="wp-layer-btn" data-wp-layer="satellite" title="Satellite imagery tiles (Esri)">Satellite</button>
+              <button type="button" class="wp-layer-btn" data-wp-layer="metric" title="Offline local East/North metric grid (L.CRS.Simple)">Metric Grid</button>
+            </div>
+            <button type="button" class="btn-secondary active" id="wpClickAddBtn" title="Toggle click-on-map to append waypoints">📌 Click Map: ON</button>
+            <button type="button" class="btn-secondary" id="wpCenterRoverBtn" title="Center map on rover GPS">🎯 Rover</button>
+            <button type="button" class="btn-secondary" id="wpAddCurGpsBtn" title="Add current rover GPS position as a waypoint">📍 +GPS</button>
+            <span class="wp-map-mode-badge" id="wpMapModeBadge">Metric Grid</span>
+          </div>
+
+          <div class="wp-map-wrap">
+            <div id="wpMap" class="wp-map"></div>
+          </div>
+
+          <div class="wp-coord-bar">
+            <input type="text" class="ctrl-num wp-coord-input" id="wpCoordInput" placeholder="Paste Google Maps URL or lat, lon (e.g. 17.05420, 74.26380)" />
+            <button type="button" class="btn-primary" id="wpAddCoordBtn">+ Add Point</button>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: WAYPOINTS LIST, LIVE GPS/IMU DELTA & MISSION CONTROLS -->
+        <div class="wp-side-col">
+          <div class="res-chart-box wp-box">
+            <div class="wp-box-head">
+              <span class="res-chart-title">Waypoints (<span id="wpCountTxt">0</span>)</span>
+              <div class="wp-box-head-actions">
+                <a class="btn-secondary wp-gmaps-route disabled" id="wpOpenGmapsRoute" href="#" target="_blank" rel="noopener" title="Open full route in Google Maps">🗺️ Google Maps</a>
+                <button type="button" class="btn-secondary" id="wpClearBtn" title="Clear all waypoints">Clear</button>
+              </div>
+            </div>
+            <div class="wp-list" id="wpList">
+              <div class="wp-empty">Click the map or paste a Google Maps URL / coordinates to add waypoints.</div>
+            </div>
+          </div>
+
+          <div class="res-chart-box wp-box" id="wpTelemetryBox">
+            <div class="res-chart-title">Live Navigation Delta (GPS + IMU)</div>
+            <div class="wp-telem-grid">
+              <div class="wp-telem-item"><span>Current GPS</span><strong id="wpCurGpsTxt">--</strong></div>
+              <div class="wp-telem-item"><span>Target WP</span><strong id="wpTargetTxt">--</strong></div>
+              <div class="wp-telem-item"><span>Distance</span><strong id="wpDistTxt">-- m</strong></div>
+              <div class="wp-telem-item"><span>Target Bearing</span><strong id="wpBearingTxt">--°</strong></div>
+              <div class="wp-telem-item"><span>IMU Heading</span><strong id="wpHeadingTxt">--°</strong></div>
+              <div class="wp-telem-item"><span>Heading Δ</span><strong id="wpErrTxt">--°</strong></div>
+              <div class="wp-telem-item"><span>Command</span><strong id="wpActionTxt">IDLE</strong></div>
+              <div class="wp-telem-item"><span>Motors (L/R)</span><strong id="wpPwmTxt">0 / 0</strong></div>
+            </div>
+          </div>
+
+          <div class="res-chart-box wp-box">
+            <div class="res-chart-title">Mission Settings</div>
+            <div class="ctrl-inline-3">
+              <label>Radius (m)
+                <input type="number" class="ctrl-num" id="wpRadiusInput" min="0.5" max="25" step="0.5" value="2.5" />
+              </label>
+              <label>Cruise (0.2–1)
+                <input type="number" class="ctrl-num" id="wpCruiseInput" min="0.2" max="1.0" step="0.05" value="0.60" />
+              </label>
+              <label>Turn (0.2–1)
+                <input type="number" class="ctrl-num" id="wpTurnInput" min="0.2" max="1.0" step="0.05" value="0.60" />
+              </label>
+            </div>
+            <label class="ctrl-check" style="margin-top:4px;">
+              <input type="checkbox" id="wpBeepCheck" checked />
+              <span>Beep buzzer when waypoint reached</span>
+            </label>
+          </div>
+
+          <div class="wp-actions">
+            <button type="button" class="btn-primary wp-start-btn" id="wpStartBtn">🚀 Start Waypoint Mission</button>
+            <button type="button" class="btn-secondary wp-stop-btn" id="wpStopBtn" disabled>⏹ Stop</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="res-hint" id="wpHint">Add waypoints on the map or via coordinates/Google Maps URL, then click Start Waypoint Mission.</div>
+    </div>
+  </div>
+
   <script src="libs/socket.io.min.js"></script>
+  <script src="libs/leaflet/leaflet.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
