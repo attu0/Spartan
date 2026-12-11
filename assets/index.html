@@ -13,6 +13,32 @@
 </head>
 <body>
 
+  <!-- LOGIN GATE OVERLAY (Blocks dashboard until authenticated) -->
+  <div class="auth-overlay show" id="loginOverlay" role="dialog" aria-modal="true" aria-label="Spartan Dashboard Login">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark"></div>
+        <span class="brand-title">SPARTAN</span>
+        <span class="ctrl-badge" id="loginConnBadge">Checking link…</span>
+      </div>
+      <h2 class="auth-heading">Rover Control Login</h2>
+      <p class="auth-sub" id="loginSubTxt">Enter the master password to access rover, arm, and camera controls.</p>
+      <form id="loginForm" class="auth-form" autocomplete="off">
+        <label class="auth-label" for="loginPwInput">Master Password</label>
+        <div class="auth-input-row">
+          <input type="password" id="loginPwInput" class="ctrl-num auth-input" placeholder="Enter password" required autofocus />
+          <button type="button" class="btn-secondary" id="loginShowBtn" title="Show/hide password">👁</button>
+        </div>
+        <div class="auth-err" id="loginErrTxt" hidden></div>
+        <div class="auth-default-hint" id="loginDefaultHint" hidden>First-boot default: <code>spartan123</code> (change after login)</div>
+        <button type="submit" class="btn-primary auth-submit-btn" id="loginSubmitBtn">🔓 Unlock Dashboard</button>
+      </form>
+      <div class="auth-footer-row">
+        <button type="button" class="sb-stop-btn" id="loginEstopBtn" title="Emergency Stop All Actuators">■ Emergency Stop</button>
+      </div>
+    </div>
+  </div>
+
   <!-- MAIN SHELL (Full Width - Original 3-Column UI) -->
   <div class="main-shell" id="mainShell">
     <!-- TOP HEADER -->
@@ -38,6 +64,8 @@
           <span id="themeIcon">🌙</span>
           <span id="themeTxt">Dark Mode</span>
         </button>
+        <button class="btn-secondary" id="pwChangeBtn" title="Change master password">🔑</button>
+        <button class="btn-secondary" id="lockAppBtn" title="Lock dashboard &amp; protected sections">🔒 Lock</button>
       </div>
     </header>
 
@@ -336,6 +364,7 @@
     <div class="res-card" role="dialog" aria-label="System resources logger">
       <div class="res-head">
         <span class="res-title"><i class="fa-solid fa-chart-line"></i> System Resources</span>
+        <button type="button" class="btn-secondary auth-scope-btn" data-auth-scope-btn="resources" title="Unlock 1h / 1D resource history">🔒 Locked</button>
         <span class="res-live-dot" id="resLiveDot" title="Flashes when live data arrives"></span>
         <div class="res-tabs" id="resTabs">
           <button class="res-tab active" data-rtab="live">Live</button>
@@ -369,6 +398,7 @@
     <div class="res-card" role="dialog" aria-label="Navigation: heading, attitude and GPS">
       <div class="res-head">
         <span class="res-title">Navigation · IMU + GPS</span>
+        <button type="button" class="btn-secondary auth-scope-btn" data-auth-scope-btn="imu" title="Unlock IMU calibration &amp; zero actions">🔒 Locked</button>
         <span class="res-live-dot" id="navLiveDot" title="Flashes while live data arrives"></span>
         <button class="res-close" id="navClose" title="Close">×</button>
       </div>
@@ -410,6 +440,7 @@
     <div class="res-card wifi-card" role="dialog" aria-label="Wi-Fi and IP address">
       <div class="res-head">
         <span class="res-title">Wi-Fi · Network Info</span>
+        <button type="button" class="btn-secondary auth-scope-btn" data-auth-scope-btn="wifi" title="Unlock IP &amp; network details">🔒 Locked</button>
         <button class="res-close" id="wifiClose" title="Close">×</button>
       </div>
       <div class="wifi-ip-box">
@@ -460,6 +491,7 @@
     <div class="res-card ctrl-card" role="dialog" aria-label="Control panel for PWM, durations and UI configs">
       <div class="res-head">
         <span class="res-title">Control Panel · PWM &amp; Configs</span>
+        <button type="button" class="btn-secondary auth-scope-btn" data-auth-scope-btn="controls" title="Unlock control panel changes &amp; timed PWM">🔒 Locked</button>
         <span class="ctrl-badge" id="ctrlStatusBadge">Code Defaults</span>
         <div class="ctrl-head-actions">
           <button class="btn-secondary" id="ctrlApplyBtn" title="Apply changes for this browser/server session only">Apply (Session)</button>
@@ -629,6 +661,7 @@
     <div class="res-card wp-card" role="dialog" aria-label="Waypoint mission planner">
       <div class="res-head">
         <span class="res-title">Waypoint Mission · GPS + IMU</span>
+        <button type="button" class="btn-secondary auth-scope-btn" data-auth-scope-btn="waypoint" title="Unlock Start Mission &amp; rover route save/delete">🔒 Locked</button>
         <span class="ctrl-badge" id="wpImuBadge">IMU: --</span>
         <span class="ctrl-badge" id="wpGpsBadge">GPS: --</span>
         <span class="ctrl-badge" id="wpMissionBadge">IDLE</span>
@@ -736,6 +769,51 @@
       </div>
 
       <div class="res-hint" id="wpHint">Add waypoints on the map or via coordinates/Google Maps URL, then click Start Waypoint Mission.</div>
+    </div>
+  </div>
+
+  <!-- SECTION UNLOCK PASSWORD PROMPT -->
+  <div class="res-modal auth-prompt-modal" id="pwPromptModal" aria-hidden="true">
+    <div class="res-card auth-prompt-card" role="dialog" aria-label="Unlock protected section">
+      <div class="res-head">
+        <span class="res-title" id="pwPromptTitle">🔒 Unlock Protected Action</span>
+        <button class="res-close" id="pwPromptClose" title="Close">×</button>
+      </div>
+      <p class="auth-sub" id="pwPromptDesc">Re-enter the master password to unlock this section.</p>
+      <form id="pwPromptForm" class="auth-form" autocomplete="off">
+        <input type="password" id="pwPromptInput" class="ctrl-num auth-input" placeholder="Master password" required />
+        <div class="auth-err" id="pwPromptErr" hidden></div>
+        <div class="auth-prompt-actions">
+          <button type="button" class="btn-secondary" id="pwPromptCancel">Cancel</button>
+          <button type="submit" class="btn-primary">🔓 Unlock</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CHANGE MASTER PASSWORD MODAL -->
+  <div class="res-modal auth-prompt-modal" id="pwChangeModal" aria-hidden="true">
+    <div class="res-card auth-prompt-card" role="dialog" aria-label="Change master password">
+      <div class="res-head">
+        <span class="res-title">🔑 Change Master Password</span>
+        <button class="res-close" id="pwChangeClose" title="Close">×</button>
+      </div>
+      <form id="pwChangeForm" class="auth-form" autocomplete="off">
+        <label class="auth-label">Current Password
+          <input type="password" id="pwCurInput" class="ctrl-num auth-input" required />
+        </label>
+        <label class="auth-label">New Password (min 4 chars)
+          <input type="password" id="pwNewInput" class="ctrl-num auth-input" minlength="4" maxlength="128" required />
+        </label>
+        <label class="auth-label">Confirm New Password
+          <input type="password" id="pwConfirmInput" class="ctrl-num auth-input" minlength="4" maxlength="128" required />
+        </label>
+        <div class="auth-err" id="pwChangeErr" hidden></div>
+        <div class="auth-prompt-actions">
+          <button type="button" class="btn-secondary" id="pwChangeCancel">Cancel</button>
+          <button type="submit" class="btn-primary">Save Password</button>
+        </div>
+      </form>
     </div>
   </div>
 

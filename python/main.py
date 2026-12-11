@@ -18,6 +18,7 @@ from arduino.app_bricks.dbstorage_tsstore import TimeSeriesStore
 
 from waypoint_nav import compute_waypoint_cmd, validate_mission_settings, validate_waypoints
 from route_store import RouteStore
+from auth_store import AuthManager
 
 # Optional heavy modules: if they fail to import, the rover/arm/IMU/GPS still run.
 try:
@@ -60,6 +61,7 @@ except Exception:
 web_ui = WebUI()
 db = TimeSeriesStore()
 route_store = RouteStore(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes.json"))
+auth_mgr = AuthManager(os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth.json"))
 
 # --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---
 WATCHDOG_S = 0.5          # stop rover/arm if no command for this long
@@ -565,8 +567,94 @@ def _cancel_waypoint_locked():
     return was_wp
 
 
+def _require_login(sid, action_name):
+    if auth_mgr.is_logged_in(sid):
+        return True
+    _send_ui_safe("auth_required", {"scope": "login", "action": action_name})
+    return False
+
+
+def _require_scope(sid, scope, action_name):
+    if not _require_login(sid, action_name):
+        return False
+    if auth_mgr.has_scope(sid, scope):
+        return True
+    _send_ui_safe("auth_required", {"scope": scope, "action": action_name})
+    return False
+
+
+# ---------------- Auth socket handlers ----------------
+def on_auth_status(sid, data):
+    _send_ui_safe("auth_state", auth_mgr.session_status(sid))
+
+
+def on_auth_login(sid, data):
+    pwd = str((data or {}).get("password", ""))
+    sess = auth_mgr.login(sid, pwd)
+    if sess is None:
+        _send_ui_safe("auth_login_result", {"ok": False, "error": "Incorrect password"})
+        return
+    _send_ui_safe("auth_login_result", {"ok": True, **sess})
+    _send_ui_safe("auth_state", sess)
+    log("Dashboard authenticated")
+
+
+def on_auth_resume(sid, data):
+    token = str((data or {}).get("token", ""))
+    sess = auth_mgr.resume_session(sid, token)
+    if sess is None:
+        _send_ui_safe("auth_state", auth_mgr.session_status(sid))
+        return
+    _send_ui_safe("auth_state", sess)
+
+
+def on_auth_logout(sid, data):
+    auth_mgr.logout(sid)
+    _send_ui_safe("auth_state", {"logged_in": False, "unlocked": [], "using_default": auth_mgr.is_using_default()})
+    log("Dashboard locked (logged out)")
+
+
+def on_auth_unlock(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    scope = str(payload.get("scope", "")).strip().lower()
+    pwd = str(payload.get("password", ""))
+    try:
+        ok, res = auth_mgr.unlock_scope(sid, scope, pwd)
+    except ValueError as e:
+        _send_ui_safe("auth_unlock_result", {"ok": False, "scope": scope, "error": str(e)})
+        return
+    if not ok:
+        _send_ui_safe("auth_unlock_result", {"ok": False, "scope": scope, "error": res})
+        return
+    _send_ui_safe("auth_unlock_result", {"ok": True, "scope": scope, **res})
+    _send_ui_safe("auth_state", res)
+    log(f"Section unlocked: {scope}")
+
+
+def on_auth_lock(sid, data):
+    scope = (data or {}).get("scope") if isinstance(data, dict) else None
+    sess = auth_mgr.lock_scope(sid, scope)
+    if sess is not None:
+        _send_ui_safe("auth_state", sess)
+
+
+def on_auth_change_password(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    cur_pw = str(payload.get("current_password", ""))
+    new_pw = str(payload.get("new_password", ""))
+    ok, res = auth_mgr.change_password(sid, cur_pw, new_pw)
+    if not ok:
+        _send_ui_safe("auth_change_result", {"ok": False, "error": res})
+        return
+    _send_ui_safe("auth_change_result", {"ok": True, **res})
+    _send_ui_safe("auth_state", res)
+    log("Master password updated")
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
+    if not _require_login(sid, "drive"):
+        return
     with lock:
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
@@ -619,6 +707,8 @@ def on_estop(sid, data):
 
 def on_arm_dir(sid, data):
     """Open-loop direction control (-1, 0, 1) for Base, Shoulder, End Effector."""
+    if not _require_login(sid, "arm_dir"):
+        return
     with lock:
         db = config["armDeadband"]
         dir_b = _dir_from_val(float(data.get("base", 0)), deadband=db)
@@ -637,6 +727,8 @@ def on_arm_dir(sid, data):
 
 
 def on_rover_auto(sid, data):
+    if not _require_login(sid, "rover_auto"):
+        return
     enabled = bool((data or {}).get("enabled", False))
     if enabled and not bool((data or {}).get("force", False)):
         with sensor_lock:
@@ -691,6 +783,8 @@ def on_rover_auto(sid, data):
 
 
 def on_arm_auto(sid, data):
+    if not _require_login(sid, "arm_auto"):
+        return
     enabled = bool((data or {}).get("enabled", False))
     with lock:
         state["arm_auto"] = enabled
@@ -753,6 +847,8 @@ def grab_camera_b64():
 
 
 def on_cnn_predict(sid, data):
+    if not _require_login(sid, "cnn_predict"):
+        return
     def work():
         try:
             img = data.get("image") or grab_camera_b64()
@@ -798,6 +894,8 @@ threading.Timer(0.5, _start_vision_safe).start()
 
 
 def on_vision_mode(sid, data):
+    if not _require_login(sid, "vision_mode"):
+        return
     if vision is None:
         log("Vision unavailable (import failed, see Python log)")
         return
@@ -808,6 +906,8 @@ def on_vision_mode(sid, data):
 
 
 def on_relay(sid, data):
+    if not _require_login(sid, "relay"):
+        return
     on = bool((data or {}).get("on", False))
     with lock:
         state["relay"] = on
@@ -817,6 +917,8 @@ def on_relay(sid, data):
 
 
 def on_buzzer(sid, data):
+    if not _require_login(sid, "buzzer"):
+        return
     on = bool((data or {}).get("on", False))
     with lock:
         state["buzzer"] = on
@@ -839,6 +941,8 @@ def _apply_runtime_config(new_cfg):
 
 
 def on_update_config(sid, data):
+    if not _require_scope(sid, "controls", "update_config"):
+        return
     new_cfg = _validate_and_clamp_config(data)
     snapshot = _apply_runtime_config(new_cfg)
     _send_ui_safe("config_state", {"config": snapshot, "saved": False})
@@ -850,6 +954,8 @@ def on_update_config(sid, data):
 
 
 def on_save_config(sid, data):
+    if not _require_scope(sid, "controls", "save_config"):
+        return
     new_cfg = _validate_and_clamp_config(data)
     snapshot = _apply_runtime_config(new_cfg)
     try:
@@ -863,6 +969,8 @@ def on_save_config(sid, data):
 
 
 def on_timed_drive(sid, data):
+    if not _require_scope(sid, "controls", "timed_drive"):
+        return
     payload = data if isinstance(data, dict) else {}
     left_pwm = _clamp_num(payload.get("left_pwm", 0), -255, 255, 0, as_int=True)
     right_pwm = _clamp_num(payload.get("right_pwm", 0), -255, 255, 0, as_int=True)
@@ -933,34 +1041,46 @@ def on_timed_drive(sid, data):
 
 
 def on_relay_pulse(sid, data):
+    if not _require_scope(sid, "controls", "relay_pulse"):
+        return
     ms = _clamp_num((data or {}).get("duration_ms"), 50, 15000, config["relayPulseMs"], as_int=True)
     mega.send_once(f"r p {ms}")
     log(f"Relay pulse (pin 11): {ms} ms")
 
 
 def on_buzzer_beep(sid, data):
+    if not _require_scope(sid, "controls", "buzzer_beep"):
+        return
     ms = _clamp_num((data or {}).get("duration_ms"), 30, 5000, config["buzzerBeepMs"], as_int=True)
     mega.send_once(f"b p {ms}")
     log(f"Buzzer beep (pin 10): {ms} ms")
 
 
 def on_recalibrate_imu(sid, data):
+    if not _require_scope(sid, "imu", "recalibrate_imu"):
+        return
     mcu("recalibrate_imu_gyro")
     log("IMU: recalibrating gyro bias (keep rover still ~2 s)")
 
 
 def on_start_mag_cal(sid, data):
+    if not _require_scope(sid, "imu", "start_mag_cal"):
+        return
     ms = _clamp_num((data or {}).get("duration_ms"), 3000, 30000, 15000, as_int=True)
     mcu("start_mag_cal", ms)
     log(f"IMU: magnetometer 3D calibration started ({ms // 1000} s) — rotate rover slowly")
 
 
 def on_skip_mag_cal(sid, data):
+    if not _require_scope(sid, "imu", "skip_mag_cal"):
+        return
     mcu("skip_mag_cal")
     log("IMU: compass calibration skipped — settling heading")
 
 
 def on_reset_imu_ref(sid, data):
+    if not _require_scope(sid, "imu", "reset_imu_ref"):
+        return
     mcu("reset_ref")
     log("IMU: reference heading zeroed")
 
@@ -1141,6 +1261,9 @@ def on_waypoint_mission(sid, data):
         log("Waypoint mission stopped")
         return
 
+    if not _require_scope(sid, "waypoint", "waypoint_start"):
+        return
+
     try:
         waypoints = validate_waypoints(payload.get("waypoints"))
         opts = validate_mission_settings(payload.get("settings"))
@@ -1195,10 +1318,14 @@ def on_waypoint_mission(sid, data):
 
 
 def on_route_list(sid, data):
+    if not _require_login(sid, "route_list"):
+        return
     _send_ui_safe("route_list_result", {"ok": True, "routes": route_store.list_routes()})
 
 
 def on_route_save(sid, data):
+    if not _require_scope(sid, "waypoint", "route_save"):
+        return
     payload = data if isinstance(data, dict) else {}
     try:
         saved = route_store.save_route(
@@ -1215,6 +1342,8 @@ def on_route_save(sid, data):
 
 
 def on_route_load(sid, data):
+    if not _require_login(sid, "route_load"):
+        return
     payload = data if isinstance(data, dict) else {}
     try:
         route = route_store.get_route(payload.get("name"))
@@ -1227,6 +1356,8 @@ def on_route_load(sid, data):
 
 
 def on_route_delete(sid, data):
+    if not _require_scope(sid, "waypoint", "route_delete"):
+        return
     payload = data if isinstance(data, dict) else {}
     try:
         name = str(payload.get("name") or "").strip()
@@ -1239,7 +1370,29 @@ def on_route_delete(sid, data):
         _send_ui_safe("route_delete_result", {"ok": False, "error": str(e)})
 
 
-for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
+def on_get_samples_ws(sid, data):
+    if not _require_scope(sid, "resources", "get_samples"):
+        return
+    payload = data if isinstance(data, dict) else {}
+    res = str(payload.get("resource", "cpu"))
+    start = str(payload.get("start", "-1h"))
+    win = str(payload.get("aggr_window", "5m"))
+    rows = _read_samples_rows(res, start, win)
+    _send_ui_safe("samples_result", {"ok": True, "resource": res, "start": start, "samples": rows})
+
+
+def on_get_network_info_ws(sid, data):
+    if not _require_scope(sid, "wifi", "get_network_info"):
+        return
+    _send_ui_safe("network_info_result", {"ok": True, **_collect_network_info()})
+
+
+for name, fn in [("auth_status", on_auth_status), ("auth_login", on_auth_login),
+                 ("auth_resume", on_auth_resume), ("auth_logout", on_auth_logout),
+                 ("auth_unlock", on_auth_unlock), ("auth_lock", on_auth_lock),
+                 ("auth_change_password", on_auth_change_password),
+                 ("get_samples", on_get_samples_ws), ("get_network_info", on_get_network_info_ws),
+                 ("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
                  ("waypoint_mission", on_waypoint_mission),
                  ("route_list", on_route_list), ("route_save", on_route_save),
@@ -1514,7 +1667,7 @@ threading.Thread(target=imu_loop, daemon=True).start()
 # ---------------- System resources logger ----------------
 # Samples CPU / memory every ~5 s, stores them in the time-series DB, pushes live
 # values to the browser and serves history for the 1 h / 1 D charts.
-def on_get_samples(resource: str, start: str, aggr_window: str):
+def _read_samples_rows(resource: str, start: str, aggr_window: str):
     try:
         samples = db.read_samples(measure=resource, start_from=start,
                                   aggr_window=aggr_window, aggr_func="mean", limit=100)
@@ -1524,10 +1677,16 @@ def on_get_samples(resource: str, start: str, aggr_window: str):
         return []
 
 
+def on_get_samples(resource: str, start: str, aggr_window: str):
+    if not auth_mgr.any_session_has_scope("resources"):
+        return {"locked": True, "error": "Unlock Resources to view history"}
+    return _read_samples_rows(resource, start, aggr_window)
+
+
 web_ui.expose_api("GET", "/get_samples/{resource}/{start}/{aggr_window}", on_get_samples)
 
 
-def on_get_network_info():
+def _collect_network_info():
     """Return the live active LAN/Wi-Fi IPv4 address (excluding Docker/virtual/down interfaces)."""
     hostname = socket.gethostname()
     route_ip = None
@@ -1577,6 +1736,12 @@ def on_get_network_info():
         "all": [{"iface": c[1], "ip": c[2]} for c in candidates],
         "ts": time.time(),
     }
+
+
+def on_get_network_info():
+    if not auth_mgr.any_session_has_scope("wifi"):
+        return {"locked": True, "error": "Unlock Wi-Fi to view IP & network info"}
+    return _collect_network_info()
 
 
 try:
