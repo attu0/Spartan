@@ -30,8 +30,6 @@
     let isConnected = false;
     let stopSimWaypointMission = () => {};
     let handleRemoteWaypointState = () => {};
-    let requireScope = (_scope, _label, cb) => { if (cb) cb(); };
-    let isScopeUnlocked = () => true;
     const socket = io();
 
     // Rover + Live GPS coordinates
@@ -489,7 +487,6 @@
       if (document.querySelector('.res-modal.show')) return;
       const k = e.key.toLowerCase();
       if (k === ' ') { e.preventDefault(); emergencyStop(); return; }
-      if (document.querySelector('.auth-overlay.show')) return;
       if (KEYDIR[k] && !e.repeat) { heldKeys.add(k); setRoverDrive(KEYDIR[k]); }
     });
     window.addEventListener('keyup', (e) => {
@@ -1775,32 +1772,8 @@
     if (tab === 'live') drawAll();
   }, 2000);
 
-  // ---- history (Socket.IO / REST, gated by 'resources' scope) ----
-  let pendingSampleLoads = {};
-  socket.on('samples_result', res => {
-    if (!res || !res.ok) return;
-    const key = `${res.resource}:${res.start}`;
-    const resolve = pendingSampleLoads[key];
-    if (resolve) {
-      delete pendingSampleLoads[key];
-      resolve(Array.isArray(res.samples) ? res.samples : []);
-    }
-  });
-
+  // ---- history (REST on the board) ----
   async function fetchSamples(resource, start, win, keep) {
-    if (isConnected) {
-      return new Promise(resolve => {
-        const key = `${resource}:${start}`;
-        pendingSampleLoads[key] = rows => resolve(rows.slice(-keep));
-        socket.emit('get_samples', { resource, start, aggr_window: win });
-        setTimeout(() => {
-          if (pendingSampleLoads[key]) {
-            delete pendingSampleLoads[key];
-            resolve([]);
-          }
-        }, 3000);
-      });
-    }
     try {
       const r = await fetch(`/get_samples/${resource}/${start}/${win}`);
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1820,20 +1793,12 @@
 
   // ---- tabs / open / close ----
   document.querySelectorAll('.res-tab').forEach(b => b.addEventListener('click', () => {
-    const nextTab = b.dataset.rtab;
-    const activateTab = () => {
-      document.querySelectorAll('.res-tab').forEach(x => x.classList.toggle('active', x === b));
-      tab = nextTab;
-      Object.values(charts).forEach(c => c.hover = -1);
-      if (tab === 'live') hint.textContent = 'Live: sampled every 5 s from the UNO Q.';
-      drawAll();
-      if (tab !== 'live') loadHistory(tab);
-    };
-    if (nextTab !== 'live') {
-      requireScope('resources', 'Resources History', activateTab);
-    } else {
-      activateTab();
-    }
+    document.querySelectorAll('.res-tab').forEach(x => x.classList.toggle('active', x === b));
+    tab = b.dataset.rtab;
+    Object.values(charts).forEach(c => c.hover = -1);
+    if (tab === 'live') hint.textContent = 'Live: sampled every 5 s from the UNO Q.';
+    drawAll();
+    if (tab !== 'live') loadHistory(tab);
   }));
   const open = () => { modal.classList.add('show'); modal.setAttribute('aria-hidden', 'false');
     requestAnimationFrame(() => { drawAll(); if (tab !== 'live') loadHistory(tab); }); };
@@ -2131,9 +2096,7 @@
   const skipCalBtn = $('imuSkipCalBtn');
   if (skipCalBtn) {
     skipCalBtn.addEventListener('click', () => {
-      requireScope('imu', 'IMU Calibration', () => {
-        if (isConnected) socket.emit('skip_mag_cal', {});
-      });
+      if (isConnected) socket.emit('skip_mag_cal', {});
     });
   }
 
@@ -2147,22 +2110,18 @@
 
   $('navCalGyroBtn').addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    requireScope('imu', 'IMU Calibration', () => {
-      if (isConnected) socket.emit('recalibrate_imu', {});
-      else logSerial('Sim Mode: Gyro zeroed');
-    });
+    if (isConnected) socket.emit('recalibrate_imu', {});
+    else logSerial('Sim Mode: Gyro zeroed');
   });
 
   $('navCalMagBtn').addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    requireScope('imu', 'IMU Calibration', () => {
-      if (isConnected) {
-        socket.emit('start_mag_cal', { duration_ms: 15000 });
-        $('navHint').textContent = 'Rotate rover slowly in all directions for 15 s…';
-      } else {
-        logSerial('Sim Mode: Mag calibration requires live hardware');
-      }
-    });
+    if (isConnected) {
+      socket.emit('start_mag_cal', { duration_ms: 15000 });
+      $('navHint').textContent = 'Rotate rover slowly in all directions for 15 s…';
+    } else {
+      logSerial('Sim Mode: Mag calibration requires live hardware');
+    }
   });
   socket.on('telemetry', t => {
     const g = t && t.gps; if (!g) return;
@@ -2232,46 +2191,33 @@
   let currentIp = '';
   let wifiPoll = null;
 
-  function applyWifiInfo(d) {
-    currentIp = d.ip || location.hostname || '127.0.0.1';
-    ipEl.textContent = currentIp;
-    hostEl.textContent = d.hostname || location.hostname || '--';
-    const extra = Array.isArray(d.all) && d.all.length > 1
-      ? ` (${d.all.map(a => `${a.iface}: ${a.ip}`).join(', ')})`
-      : '';
-    ifaceEl.textContent = (d.interface || '--') + extra;
-    hintEl.textContent = `Live IP from UNO Q (updated ${new Date().toLocaleTimeString()}).`;
-  }
-
-  socket.on('network_info_result', d => {
-    if (!d || !d.ok) return;
-    applyWifiInfo(d);
-  });
-
   async function refreshWifiInfo() {
     urlEl.textContent = location.origin || location.hostname || 'localhost';
-    if (!isScopeUnlocked('wifi')) {
-      currentIp = '';
-      ipEl.textContent = '🔒 Locked';
-      hostEl.textContent = 'Locked';
-      ifaceEl.textContent = 'Unlock Wi-Fi to view IP & interface';
-      hintEl.textContent = 'Click "🔒 Locked" above or "Copy IP" to enter the master password.';
-      return;
+    try {
+      const r = await fetch(`/network_info?t=${Date.now()}`, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      currentIp = d.ip || location.hostname || '127.0.0.1';
+      ipEl.textContent = currentIp;
+      hostEl.textContent = d.hostname || location.hostname || '--';
+      const extra = Array.isArray(d.all) && d.all.length > 1
+        ? ` (${d.all.map(a => `${a.iface}: ${a.ip}`).join(', ')})`
+        : '';
+      ifaceEl.textContent = (d.interface || '--') + extra;
+      hintEl.textContent = `Live IP from UNO Q (updated ${new Date().toLocaleTimeString()}).`;
+    } catch (e) {
+      currentIp = location.hostname || '127.0.0.1';
+      ipEl.textContent = currentIp;
+      hostEl.textContent = location.hostname || 'local';
+      ifaceEl.textContent = isSimMode ? 'Simulated / Browser Host' : 'Browser Host (UNO Q offline)';
+      hintEl.textContent = isConnected ? 'Could not fetch /network_info; showing browser host.' : 'Offline — showing current browser host.';
     }
-    if (isConnected) {
-      socket.emit('get_network_info', {});
-      return;
-    }
-    currentIp = location.hostname || '127.0.0.1';
-    ipEl.textContent = currentIp;
-    hostEl.textContent = location.hostname || 'local';
-    ifaceEl.textContent = isSimMode ? 'Simulated / Browser Host' : 'Browser Host (UNO Q offline)';
-    hintEl.textContent = 'Offline — showing current browser host.';
   }
 
   const open = () => {
     modal.classList.add('show');
     modal.setAttribute('aria-hidden', 'false');
+    hintEl.textContent = 'Querying UNO Q network interface…';
     refreshWifiInfo();
     clearInterval(wifiPoll);
     wifiPoll = setInterval(refreshWifiInfo, 2000);
@@ -2288,18 +2234,15 @@
   modal.addEventListener('click', e => { if (e.target === modal) close(); });
   window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
 
-  copyBtn.addEventListener('click', () => {
-    requireScope('wifi', 'Wi-Fi & Network Info', async () => {
-      await refreshWifiInfo();
-      if (!currentIp) return;
-      try {
-        await navigator.clipboard.writeText(currentIp);
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = 'Copy IP'; }, 1500);
-      } catch (e) {
-        hintEl.textContent = `Copy manually: ${currentIp}`;
-      }
-    });
+  copyBtn.addEventListener('click', async () => {
+    if (!currentIp) return;
+    try {
+      await navigator.clipboard.writeText(currentIp);
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => { copyBtn.textContent = 'Copy IP'; }, 1500);
+    } catch (e) {
+      hintEl.textContent = `Copy manually: ${currentIp}`;
+    }
   });
 })();
 
@@ -2476,42 +2419,36 @@ let stopTimedDriveUI = () => {};
   });
 
   applyBtn.addEventListener('click', () => {
-    requireScope('controls', 'Control Panel Actions', () => {
-      applySessionConfig(readFormConfig(), true);
-    });
+    applySessionConfig(readFormConfig(), true);
   });
 
   saveBtn.addEventListener('click', () => {
-    requireScope('controls', 'Control Panel Actions', () => {
-      const next = readFormConfig();
-      uiConfig = { ...next };
-      writeFormConfig(uiConfig);
-      applyTheme(uiConfig.theme);
-      if (!isConnected) {
-        ctrlSessionModified = true;
-        setStatusBadge('session', 'Session Only');
-        hint.textContent = 'UNO Q offline — applied for this session only. Connect to UNO Q to save into source files.';
-        logSerial('Save to Code requires UNO Q connection (applied to session only)');
-        return;
-      }
-      ctrlSessionModified = false;
-      setStatusBadge('dirty', 'Saving…');
-      hint.textContent = 'Writing defaults to python/main.py, assets/app.js and sketch/sketch.ino…';
-      socket.emit('save_config', uiConfig);
-    });
+    const next = readFormConfig();
+    uiConfig = { ...next };
+    writeFormConfig(uiConfig);
+    applyTheme(uiConfig.theme);
+    if (!isConnected) {
+      ctrlSessionModified = true;
+      setStatusBadge('session', 'Session Only');
+      hint.textContent = 'UNO Q offline — applied for this session only. Connect to UNO Q to save into source files.';
+      logSerial('Save to Code requires UNO Q connection (applied to session only)');
+      return;
+    }
+    ctrlSessionModified = false;
+    setStatusBadge('dirty', 'Saving…');
+    hint.textContent = 'Writing defaults to python/main.py, assets/app.js and sketch/sketch.ino…';
+    socket.emit('save_config', uiConfig);
   });
 
   resetBtn.addEventListener('click', () => {
-    requireScope('controls', 'Control Panel Actions', () => {
-      uiConfig = { ...DEFAULT_UI_CONFIG };
-      ctrlSessionModified = false;
-      writeFormConfig(uiConfig);
-      applyTheme(uiConfig.theme);
-      if (isConnected) socket.emit('update_config', uiConfig);
-      setStatusBadge('', 'Code Defaults');
-      hint.textContent = 'Reverted to saved code defaults.';
-      logSerial('Control Panel reset to code defaults');
-    });
+    uiConfig = { ...DEFAULT_UI_CONFIG };
+    ctrlSessionModified = false;
+    writeFormConfig(uiConfig);
+    applyTheme(uiConfig.theme);
+    if (isConnected) socket.emit('update_config', uiConfig);
+    setStatusBadge('', 'Code Defaults');
+    hint.textContent = 'Reverted to saved code defaults.';
+    logSerial('Control Panel reset to code defaults');
   });
 
   // ---- Timed PWM Runner ----
@@ -2556,35 +2493,33 @@ let stopTimedDriveUI = () => {};
 
   testPwmRunBtn.addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    requireScope('controls', 'Timed PWM Runner', () => {
-      if (roverAutoActive) setRoverAuto(false);
-      const lPwm = clampNum(testPwmL.value, -255, 255, 0, true);
-      const rPwm = clampNum(testPwmR.value, -255, 255, 0, true);
-      const durMs = clampNum(testPwmDurMs.value, 50, 15000, 1500, true);
-      testPwmL.value = lPwm;
-      testPwmR.value = rPwm;
-      testPwmDurMs.value = durMs;
+    if (roverAutoActive) setRoverAuto(false);
+    const lPwm = clampNum(testPwmL.value, -255, 255, 0, true);
+    const rPwm = clampNum(testPwmR.value, -255, 255, 0, true);
+    const durMs = clampNum(testPwmDurMs.value, 50, 15000, 1500, true);
+    testPwmL.value = lPwm;
+    testPwmR.value = rPwm;
+    testPwmDurMs.value = durMs;
 
-      if (isConnected) {
-        socket.emit('timed_drive', { left_pwm: lPwm, right_pwm: rPwm, duration_ms: durMs });
-        startCountdown(durMs, `${lPwm}/${rPwm}`);
-        logSerial(`Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
-      } else {
-        clearTimeout(timedSimTimer);
-        roverState.rpmL = Math.round(lPwm * 1.3);
-        roverState.rpmR = Math.round(rPwm * 1.3);
-        const dirTxt = (lPwm === 0 && rPwm === 0) ? 'STOP' : `PWM ${lPwm}/${rPwm}`;
-        roverState.dir = dirTxt;
-        document.getElementById('roverStateTxt').textContent = dirTxt;
-        document.getElementById('roverVecTxt').textContent = `${dirTxt} (${durMs}ms)`;
-        startCountdown(durMs, `${lPwm}/${rPwm}`);
-        timedSimTimer = setTimeout(() => {
-          stopTimedDriveUI(true);
-          stopDriveLocal();
-        }, durMs);
-        logSerial(`Sim Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
-      }
-    });
+    if (isConnected) {
+      socket.emit('timed_drive', { left_pwm: lPwm, right_pwm: rPwm, duration_ms: durMs });
+      startCountdown(durMs, `${lPwm}/${rPwm}`);
+      logSerial(`Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
+    } else {
+      clearTimeout(timedSimTimer);
+      roverState.rpmL = Math.round(lPwm * 1.3);
+      roverState.rpmR = Math.round(rPwm * 1.3);
+      const dirTxt = (lPwm === 0 && rPwm === 0) ? 'STOP' : `PWM ${lPwm}/${rPwm}`;
+      roverState.dir = dirTxt;
+      document.getElementById('roverStateTxt').textContent = dirTxt;
+      document.getElementById('roverVecTxt').textContent = `${dirTxt} (${durMs}ms)`;
+      startCountdown(durMs, `${lPwm}/${rPwm}`);
+      timedSimTimer = setTimeout(() => {
+        stopTimedDriveUI(true);
+        stopDriveLocal();
+      }, durMs);
+      logSerial(`Sim Timed PWM: L=${lPwm} R=${rPwm} (${durMs} ms)`);
+    }
   });
 
   testPwmStopBtn.addEventListener('click', () => {
@@ -2595,35 +2530,31 @@ let stopTimedDriveUI = () => {};
   let pulseSimTimer = null;
   document.getElementById('ctrlRelayPulseBtn').addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    requireScope('controls', 'Control Panel Actions', () => {
-      const ms = clampNum(document.getElementById('cfgRelayPulseMs').value, 50, 15000, 1000, true);
-      document.getElementById('cfgRelayPulseMs').value = ms;
-      if (isConnected) {
-        socket.emit('relay_pulse', { duration_ms: ms });
-      } else {
-        clearTimeout(pulseSimTimer);
-        setRelay(true, true);
-        pulseSimTimer = setTimeout(() => setRelay(false, true), ms);
-      }
-      logSerial(`Relay pulse (pin 11): ${ms} ms`);
-    });
+    const ms = clampNum(document.getElementById('cfgRelayPulseMs').value, 50, 15000, 1000, true);
+    document.getElementById('cfgRelayPulseMs').value = ms;
+    if (isConnected) {
+      socket.emit('relay_pulse', { duration_ms: ms });
+    } else {
+      clearTimeout(pulseSimTimer);
+      setRelay(true, true);
+      pulseSimTimer = setTimeout(() => setRelay(false, true), ms);
+    }
+    logSerial(`Relay pulse (pin 11): ${ms} ms`);
   });
 
   let beepSimTimer = null;
   document.getElementById('ctrlBuzzerBeepBtn').addEventListener('click', () => {
     if (!requireActiveHardware()) return;
-    requireScope('controls', 'Control Panel Actions', () => {
-      const ms = clampNum(document.getElementById('cfgBuzzerBeepMs').value, 30, 5000, 300, true);
-      document.getElementById('cfgBuzzerBeepMs').value = ms;
-      if (isConnected) {
-        socket.emit('buzzer_beep', { duration_ms: ms });
-      } else {
-        clearTimeout(beepSimTimer);
-        setBuzzer(true, true);
-        beepSimTimer = setTimeout(() => setBuzzer(false, true), ms);
-      }
-      logSerial(`Buzzer beep (pin 10): ${ms} ms`);
-    });
+    const ms = clampNum(document.getElementById('cfgBuzzerBeepMs').value, 30, 5000, 300, true);
+    document.getElementById('cfgBuzzerBeepMs').value = ms;
+    if (isConnected) {
+      socket.emit('buzzer_beep', { duration_ms: ms });
+    } else {
+      clearTimeout(beepSimTimer);
+      setBuzzer(true, true);
+      beepSimTimer = setTimeout(() => setBuzzer(false, true), ms);
+    }
+    logSerial(`Buzzer beep (pin 10): ${ms} ms`);
   });
 
   // ---- Socket sync listeners ----
@@ -3402,17 +3333,13 @@ let stopTimedDriveUI = () => {};
   }
 
   routeSaveBtn.addEventListener('click', () => {
-    requireScope('waypoint', 'Waypoint Mission & Routes', () => {
-      const target = currentRouteName || routeSelect.value || window.prompt('Route name:', `Field Route ${savedRoutes.length + 1}`);
-      if (target) saveRouteWithName(target);
-    });
+    const target = currentRouteName || routeSelect.value || window.prompt('Route name:', `Field Route ${savedRoutes.length + 1}`);
+    if (target) saveRouteWithName(target);
   });
 
   routeSaveAsBtn.addEventListener('click', () => {
-    requireScope('waypoint', 'Waypoint Mission & Routes', () => {
-      const target = window.prompt('Save route as:', currentRouteName || `Field Route ${savedRoutes.length + 1}`);
-      if (target) saveRouteWithName(target);
-    });
+    const target = window.prompt('Save route as:', currentRouteName || `Field Route ${savedRoutes.length + 1}`);
+    if (target) saveRouteWithName(target);
   });
 
   routeLoadBtn.addEventListener('click', () => {
@@ -3437,17 +3364,15 @@ let stopTimedDriveUI = () => {};
   routeDeleteBtn.addEventListener('click', () => {
     const name = routeSelect.value || currentRouteName;
     if (!name) return;
-    requireScope('waypoint', 'Waypoint Mission & Routes', () => {
-      if (isConnected) {
-        socket.emit('route_delete', { name });
-      } else {
-        savedRoutes = savedRoutes.filter(r => r.name !== name);
-        if (currentRouteName === name) currentRouteName = '';
-        saveRoutesCache();
-        renderRouteSelect();
-        hintEl.textContent = `Deleted "${name}" from local cache.`;
-      }
-    });
+    if (isConnected) {
+      socket.emit('route_delete', { name });
+    } else {
+      savedRoutes = savedRoutes.filter(r => r.name !== name);
+      if (currentRouteName === name) currentRouteName = '';
+      saveRoutesCache();
+      renderRouteSelect();
+      hintEl.textContent = `Deleted "${name}" from local cache.`;
+    }
   });
 
   // ---- JSON & GPX Import / Export ----
@@ -3673,37 +3598,35 @@ let stopTimedDriveUI = () => {};
   startBtn.addEventListener('click', () => {
     if (!requireActiveHardware()) return;
     if (!waypoints.length) { hintEl.textContent = 'Add at least 1 waypoint first.'; return; }
-    requireScope('waypoint', 'Waypoint Mission Start', () => {
-      if (roverAutoActive) setRoverAuto(false);
-      stopTimedDriveUI(true);
+    if (roverAutoActive) setRoverAuto(false);
+    stopTimedDriveUI(true);
 
-      const settings = readSettings();
-      if (isConnected) {
-        const pose = getRoverPose();
-        if (!pose.imuReady) {
-          hintEl.textContent = 'IMU calibration not ready yet — wait for Ready status.';
-          return;
-        }
-        if (!pose.hasFix) {
-          hintEl.textContent = 'Waiting for valid GPS fix before starting mission.';
-          return;
-        }
-        missionWpIdx = 0;
-        lastMissionTelem = null;
-        socket.emit('waypoint_mission', { action: 'start', waypoints, settings });
-        hintEl.textContent = 'Starting hardware waypoint mission…';
-      } else {
-        missionActive = true;
-        missionWpIdx = 0;
-        simPauseUntil = 0;
-        lastMissionTelem = null;
-        clearInterval(simTimer);
-        simTimer = setInterval(stepSimMission, 100);
-        hintEl.textContent = `Sim Waypoint Mission started (${waypoints.length} points).`;
-        logSerial(`Sim Waypoint Mission started (${waypoints.length} points)`);
-        renderAll();
+    const settings = readSettings();
+    if (isConnected) {
+      const pose = getRoverPose();
+      if (!pose.imuReady) {
+        hintEl.textContent = 'IMU calibration not ready yet — wait for Ready status.';
+        return;
       }
-    });
+      if (!pose.hasFix) {
+        hintEl.textContent = 'Waiting for valid GPS fix before starting mission.';
+        return;
+      }
+      missionWpIdx = 0;
+      lastMissionTelem = null;
+      socket.emit('waypoint_mission', { action: 'start', waypoints, settings });
+      hintEl.textContent = 'Starting hardware waypoint mission…';
+    } else {
+      missionActive = true;
+      missionWpIdx = 0;
+      simPauseUntil = 0;
+      lastMissionTelem = null;
+      clearInterval(simTimer);
+      simTimer = setInterval(stepSimMission, 100);
+      hintEl.textContent = `Sim Waypoint Mission started (${waypoints.length} points).`;
+      logSerial(`Sim Waypoint Mission started (${waypoints.length} points)`);
+      renderAll();
+    }
   });
 
   stopBtn.addEventListener('click', () => {
@@ -3751,395 +3674,4 @@ let stopTimedDriveUI = () => {};
 
   loadDraft();
   renderAll();
-})();
-
-// ==================== AUTHENTICATION & SECTION LOCK CONTROLLER ====================
-(function () {
-  const TOKEN_KEY = 'spartan_auth_token_v1';
-  const OFFLINE_AUTH_KEY = 'spartan_offline_auth_v1';
-  const DEFAULT_SALT = 'spartan_v1_salt';
-  const DEFAULT_HASH = '35146531638774e7a758fe451fb47002af1a843a7e4e8cc8cf038b1637aaabce';
-  const SCOPE_LABELS = {
-    resources: 'Resources History',
-    controls: 'Control Panel Actions',
-    wifi: 'Wi-Fi & Network Info',
-    imu: 'IMU Calibration',
-    waypoint: 'Waypoint Mission & Routes',
-  };
-
-  // Pure-JS SHA-256 (works over plain HTTP on rover AP where crypto.subtle is unavailable)
-  function sha256Hex(str) {
-    const bytes = new TextEncoder().encode(str);
-    const words = [];
-    for (let i = 0; i < bytes.length; i++) words[i >> 2] |= bytes[i] << (24 - (i % 4) * 8);
-    const bitLen = bytes.length * 8;
-    words[bitLen >> 5] |= 0x80 << (24 - (bitLen % 32));
-    words[(((bitLen + 64) >> 9) << 4) + 15] = bitLen;
-    const K = [
-      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
-    ];
-    let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    const rotr = (n, x) => (x >>> n) | (x << (32 - n));
-    for (let i = 0; i < words.length; i += 16) {
-      const W = new Array(64);
-      for (let t = 0; t < 16; t++) W[t] = words[i + t] | 0;
-      for (let t = 16; t < 64; t++) {
-        const s0 = rotr(7, W[t - 15]) ^ rotr(18, W[t - 15]) ^ (W[t - 15] >>> 3);
-        const s1 = rotr(17, W[t - 2]) ^ rotr(19, W[t - 2]) ^ (W[t - 2] >>> 10);
-        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
-      }
-      let [a, b, c, d, e, f, g, h] = H;
-      for (let t = 0; t < 64; t++) {
-        const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
-        const ch = (e & f) ^ ((~e) & g);
-        const temp1 = (h + S1 + ch + K[t] + W[t]) | 0;
-        const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const temp2 = (S0 + maj) | 0;
-        h = g; g = f; f = e; e = (d + temp1) | 0;
-        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
-      }
-      H = H.map((v, idx) => (v + [a, b, c, d, e, f, g, h][idx]) | 0);
-    }
-    return H.map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
-  }
-  window.__spartanSha256Hex = sha256Hex;
-
-  function loadOfflineVerifier() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(OFFLINE_AUTH_KEY) || 'null');
-      if (saved && saved.salt && saved.hash) return saved;
-    } catch (e) {}
-    return { salt: DEFAULT_SALT, hash: DEFAULT_HASH, isDefault: true };
-  }
-
-  function saveOfflineVerifier(password) {
-    const salt = `sp_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
-    const hash = sha256Hex(`${salt}:${password}`);
-    try {
-      localStorage.setItem(OFFLINE_AUTH_KEY, JSON.stringify({ salt, hash, isDefault: false }));
-    } catch (e) {}
-  }
-
-  function verifyOfflinePassword(password) {
-    const v = loadOfflineVerifier();
-    return sha256Hex(`${v.salt}:${password}`) === v.hash;
-  }
-
-  const loginOverlay = document.getElementById('loginOverlay');
-  const loginConnBadge = document.getElementById('loginConnBadge');
-  const loginForm = document.getElementById('loginForm');
-  const loginPwInput = document.getElementById('loginPwInput');
-  const loginShowBtn = document.getElementById('loginShowBtn');
-  const loginErrTxt = document.getElementById('loginErrTxt');
-  const loginDefaultHint = document.getElementById('loginDefaultHint');
-  const loginEstopBtn = document.getElementById('loginEstopBtn');
-
-  const pwPromptModal = document.getElementById('pwPromptModal');
-  const pwPromptTitle = document.getElementById('pwPromptTitle');
-  const pwPromptDesc = document.getElementById('pwPromptDesc');
-  const pwPromptForm = document.getElementById('pwPromptForm');
-  const pwPromptInput = document.getElementById('pwPromptInput');
-  const pwPromptErr = document.getElementById('pwPromptErr');
-
-  const pwChangeModal = document.getElementById('pwChangeModal');
-  const pwChangeForm = document.getElementById('pwChangeForm');
-  const pwCurInput = document.getElementById('pwCurInput');
-  const pwNewInput = document.getElementById('pwNewInput');
-  const pwConfirmInput = document.getElementById('pwConfirmInput');
-  const pwChangeErr = document.getElementById('pwChangeErr');
-
-  const auth = {
-    loggedIn: false,
-    unlocked: new Set(),
-    usingDefault: loadOfflineVerifier().isDefault !== false,
-    token: sessionStorage.getItem(TOKEN_KEY) || '',
-    pendingScope: null,
-    pendingLabel: '',
-    pendingCallback: null,
-  };
-
-  isScopeUnlocked = (scope) => auth.loggedIn && auth.unlocked.has(String(scope || '').toLowerCase());
-
-  function updateAuthUI() {
-    loginOverlay.classList.toggle('show', !auth.loggedIn);
-    loginConnBadge.textContent = isConnected ? 'UNO Q Linked' : 'Offline / Sim';
-    loginConnBadge.className = 'ctrl-badge ' + (isConnected ? 'saved' : 'session');
-    loginDefaultHint.hidden = !auth.usingDefault;
-
-    document.querySelectorAll('[data-auth-scope-btn]').forEach(btn => {
-      const sc = btn.dataset.authScopeBtn;
-      const open = isScopeUnlocked(sc);
-      btn.classList.toggle('unlocked', open);
-      btn.classList.toggle('locked', !open);
-      btn.textContent = open ? '🔓 Unlocked' : '🔒 Locked';
-    });
-  }
-
-  function closePrompt() {
-    pwPromptModal.classList.remove('show');
-    pwPromptModal.setAttribute('aria-hidden', 'true');
-    pwPromptInput.value = '';
-    pwPromptErr.hidden = true;
-    auth.pendingScope = null;
-    auth.pendingCallback = null;
-  }
-
-  function openPrompt(scope, label, cb) {
-    auth.pendingScope = scope;
-    auth.pendingLabel = label || SCOPE_LABELS[scope] || scope;
-    auth.pendingCallback = cb || null;
-    pwPromptTitle.textContent = `🔒 Unlock ${auth.pendingLabel}`;
-    pwPromptDesc.textContent = `Re-enter the master password to unlock ${auth.pendingLabel}.`;
-    pwPromptErr.hidden = true;
-    pwPromptInput.value = '';
-    pwPromptModal.classList.add('show');
-    pwPromptModal.setAttribute('aria-hidden', 'false');
-    requestAnimationFrame(() => pwPromptInput.focus());
-  }
-
-  requireScope = (scope, label, cb) => {
-    if (!auth.loggedIn) {
-      updateAuthUI();
-      requestAnimationFrame(() => loginPwInput.focus());
-      return;
-    }
-    if (auth.unlocked.has(scope)) {
-      if (cb) cb();
-      return;
-    }
-    openPrompt(scope, label, cb);
-  };
-
-  document.querySelectorAll('[data-auth-scope-btn]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const sc = btn.dataset.authScopeBtn;
-      if (isScopeUnlocked(sc)) {
-        auth.unlocked.delete(sc);
-        if (isConnected) socket.emit('auth_lock', { scope: sc });
-        updateAuthUI();
-        if (sc === 'wifi' && document.getElementById('wifiModal').classList.contains('show')) {
-          document.getElementById('wifiIpTxt').textContent = '🔒 Locked';
-          document.getElementById('wifiHostTxt').textContent = 'Locked';
-          document.getElementById('wifiIfaceTxt').textContent = 'Unlock Wi-Fi to view IP & interface';
-        }
-        logSerial(`Locked ${SCOPE_LABELS[sc] || sc}`);
-      } else {
-        openPrompt(sc, SCOPE_LABELS[sc] || sc, () => {
-          if (sc === 'wifi') document.getElementById('wifiBtn').click();
-        });
-      }
-    });
-  });
-
-  loginShowBtn.addEventListener('click', () => {
-    loginPwInput.type = loginPwInput.type === 'password' ? 'text' : 'password';
-  });
-
-  loginEstopBtn.addEventListener('click', emergencyStop);
-
-  loginForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const pwd = loginPwInput.value;
-    loginErrTxt.hidden = true;
-    if (isConnected) {
-      socket.emit('auth_login', { password: pwd });
-    } else if (verifyOfflinePassword(pwd)) {
-      auth.loggedIn = true;
-      auth.unlocked.clear();
-      loginPwInput.value = '';
-      updateAuthUI();
-      logSerial('Offline session authenticated');
-    } else {
-      loginErrTxt.textContent = 'Incorrect master password.';
-      loginErrTxt.hidden = false;
-    }
-  });
-
-  pwPromptForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const pwd = pwPromptInput.value;
-    const scope = auth.pendingScope;
-    if (!scope) return;
-    pwPromptErr.hidden = true;
-    if (isConnected) {
-      socket.emit('auth_unlock', { scope, password: pwd });
-    } else if (verifyOfflinePassword(pwd)) {
-      auth.unlocked.add(scope);
-      const cb = auth.pendingCallback;
-      closePrompt();
-      updateAuthUI();
-      if (cb) cb();
-    } else {
-      pwPromptErr.textContent = 'Incorrect master password.';
-      pwPromptErr.hidden = false;
-    }
-  });
-
-  document.getElementById('pwPromptClose').addEventListener('click', closePrompt);
-  document.getElementById('pwPromptCancel').addEventListener('click', closePrompt);
-  pwPromptModal.addEventListener('click', e => { if (e.target === pwPromptModal) closePrompt(); });
-
-  // Lock entire dashboard
-  document.getElementById('lockAppBtn').addEventListener('click', () => {
-    auth.loggedIn = false;
-    auth.unlocked.clear();
-    auth.token = '';
-    sessionStorage.removeItem(TOKEN_KEY);
-    if (isConnected) socket.emit('auth_logout', {});
-    document.querySelectorAll('.res-modal.show').forEach(m => {
-      m.classList.remove('show');
-      m.setAttribute('aria-hidden', 'true');
-    });
-    updateAuthUI();
-    requestAnimationFrame(() => loginPwInput.focus());
-  });
-
-  // Change master password modal
-  const openPwChange = () => {
-    pwCurInput.value = '';
-    pwNewInput.value = '';
-    pwConfirmInput.value = '';
-    pwChangeErr.hidden = true;
-    pwChangeModal.classList.add('show');
-    pwChangeModal.setAttribute('aria-hidden', 'false');
-    requestAnimationFrame(() => pwCurInput.focus());
-  };
-  const closePwChange = () => {
-    pwChangeModal.classList.remove('show');
-    pwChangeModal.setAttribute('aria-hidden', 'true');
-  };
-  document.getElementById('pwChangeBtn').addEventListener('click', openPwChange);
-  document.getElementById('pwChangeClose').addEventListener('click', closePwChange);
-  document.getElementById('pwChangeCancel').addEventListener('click', closePwChange);
-  pwChangeModal.addEventListener('click', e => { if (e.target === pwChangeModal) closePwChange(); });
-
-  pwChangeForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const cur = pwCurInput.value;
-    const nw = pwNewInput.value;
-    const cf = pwConfirmInput.value;
-    pwChangeErr.hidden = true;
-    if (nw !== cf) {
-      pwChangeErr.textContent = 'New passwords do not match.';
-      pwChangeErr.hidden = false;
-      return;
-    }
-    if (nw.length < 4) {
-      pwChangeErr.textContent = 'New password must be at least 4 characters.';
-      pwChangeErr.hidden = false;
-      return;
-    }
-    if (isConnected) {
-      auth._pendingNewOfflinePw = nw;
-      socket.emit('auth_change_password', { current_password: cur, new_password: nw });
-    } else if (verifyOfflinePassword(cur)) {
-      saveOfflineVerifier(nw);
-      auth.usingDefault = false;
-      closePwChange();
-      updateAuthUI();
-      logSerial('Offline master password updated');
-    } else {
-      pwChangeErr.textContent = 'Current password is incorrect.';
-      pwChangeErr.hidden = false;
-    }
-  });
-
-  // ---- Server Socket Auth Listeners ----
-  socket.on('connect', () => {
-    if (auth.token) socket.emit('auth_resume', { token: auth.token });
-    else socket.emit('auth_status', {});
-    updateAuthUI();
-  });
-  socket.on('disconnect', () => updateAuthUI());
-
-  socket.on('auth_state', (st) => {
-    if (!st) return;
-    auth.loggedIn = !!st.logged_in;
-    auth.unlocked = new Set(Array.isArray(st.unlocked) ? st.unlocked : []);
-    if (st.using_default != null) auth.usingDefault = !!st.using_default;
-    if (st.token) {
-      auth.token = st.token;
-      sessionStorage.setItem(TOKEN_KEY, st.token);
-    } else if (!auth.loggedIn) {
-      auth.token = '';
-      sessionStorage.removeItem(TOKEN_KEY);
-    }
-    updateAuthUI();
-  });
-
-  socket.on('auth_login_result', (res) => {
-    if (!res) return;
-    if (res.ok) {
-      saveOfflineVerifier(loginPwInput.value);
-      loginPwInput.value = '';
-      loginErrTxt.hidden = true;
-      auth.loggedIn = true;
-      auth.unlocked = new Set(res.unlocked || []);
-      auth.usingDefault = !!res.using_default;
-      if (res.token) {
-        auth.token = res.token;
-        sessionStorage.setItem(TOKEN_KEY, res.token);
-      }
-      updateAuthUI();
-      socket.emit('route_list', {});
-    } else {
-      loginErrTxt.textContent = res.error || 'Incorrect password.';
-      loginErrTxt.hidden = false;
-    }
-  });
-
-  socket.on('auth_unlock_result', (res) => {
-    if (!res) return;
-    if (res.ok) {
-      auth.unlocked = new Set(res.unlocked || []);
-      const cb = auth.pendingCallback;
-      closePrompt();
-      updateAuthUI();
-      if (cb) cb();
-    } else {
-      pwPromptErr.textContent = res.error || 'Incorrect password.';
-      pwPromptErr.hidden = false;
-    }
-  });
-
-  socket.on('auth_change_result', (res) => {
-    if (!res) return;
-    if (res.ok) {
-      if (auth._pendingNewOfflinePw) {
-        saveOfflineVerifier(auth._pendingNewOfflinePw);
-        delete auth._pendingNewOfflinePw;
-      }
-      auth.usingDefault = false;
-      closePwChange();
-      updateAuthUI();
-      logSerial('Master password updated on UNO Q');
-    } else {
-      delete auth._pendingNewOfflinePw;
-      pwChangeErr.textContent = res.error || 'Failed to update password.';
-      pwChangeErr.hidden = false;
-    }
-  });
-
-  socket.on('auth_required', (req) => {
-    if (!req) return;
-    if (req.scope === 'login') {
-      auth.loggedIn = false;
-      auth.unlocked.clear();
-      updateAuthUI();
-    } else if (req.scope && SCOPE_LABELS[req.scope]) {
-      auth.unlocked.delete(req.scope);
-      updateAuthUI();
-      openPrompt(req.scope, SCOPE_LABELS[req.scope]);
-    }
-  });
-
-  updateAuthUI();
 })();
