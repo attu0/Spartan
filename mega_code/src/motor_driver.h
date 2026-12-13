@@ -56,5 +56,5 @@ void motorsSetSpeed(int16_t m1Speed, int16_t m2Speed);
 /** Stop both motors immediately. */
 void motorsStop();
 
-/** Periodic update (enforces MOTOR_CMD_TIMEOUT_MS if non-zero). */
-void motorsUpdate();
+/** Periodic update (enforces MOTOR_CMD_TIMEOUT_MS if non-zero). Returns true if watchdog tripped. */
+bool motorsUpdate();

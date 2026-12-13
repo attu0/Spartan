@@ -308,32 +308,45 @@ class MegaLink:
                 data = ser.read(256)          # drain replies so the buffer never fills
                 if data and b"ERR" in data:
                     log(f"Mega: {data.decode(errors='ignore').strip()}")
-                if (self.last_cmd != self.STOP_CMD
-                        and time.time() - self.last_sent >= self.KEEPALIVE_S):
-                    self._write(self.last_cmd)
+                self._maybe_keepalive()
             except Exception as e:
                 self._drop(e)
 
-    def _write(self, line, track_keepalive=True):
+    def _write_locked(self, line, track_keepalive=True):
         if time.time() < self.ready_at:
-            return
+            return None
+        ser = self.ser
+        if ser is None:
+            return None
+        try:
+            ser.write((line + "\n").encode())
+            if track_keepalive:
+                self.last_sent = time.time()
+            return None
+        except Exception as e:
+            return e
+
+    def _write(self, line, track_keepalive=True):
         with self.io_lock:
-            ser = self.ser
-            if ser is None:
+            err = self._write_locked(line, track_keepalive=track_keepalive)
+        if err is not None:
+            self._drop(err)
+
+    def _maybe_keepalive(self):
+        with self.io_lock:
+            if (self.last_cmd == self.STOP_CMD
+                    or time.time() - self.last_sent < self.KEEPALIVE_S):
                 return
-            try:
-                ser.write((line + "\n").encode())
-                if track_keepalive:
-                    self.last_sent = time.time()
-            except Exception as e:
-                err = e
-            else:
-                return
-        self._drop(err)
+            err = self._write_locked(self.last_cmd, track_keepalive=True)
+        if err is not None:
+            self._drop(err)
 
     def send(self, line):
-        self.last_cmd = line
-        self._write(line, track_keepalive=True)
+        with self.io_lock:
+            self.last_cmd = line
+            err = self._write_locked(line, track_keepalive=True)
+        if err is not None:
+            self._drop(err)
 
     def send_once(self, line):
         """Send a one-shot serial command (e.g. relay/buzzer) without altering drive keepalive."""
