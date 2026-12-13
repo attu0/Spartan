@@ -694,9 +694,6 @@ class VisionController:
                     cv2.circle(bgr, (tx, ty), 4, (0, 255, 0), -1)
                 txt = f"{d['label']} {d['conf'] * 100:.0f}%"
                 cv2.putText(bgr, txt, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
-            hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
-            cv2.rectangle(bgr, (0, 0), (fw, 26), (18, 22, 28), -1)
-            cv2.putText(bgr, hdr, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 240, 245), 1, cv2.LINE_AA)
             return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
         im = Image.fromarray(frame_rgb)
@@ -711,9 +708,6 @@ class VisionController:
                 tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
                 draw.line([(cx, cy), (tx, ty)], fill=color, width=1)
             draw.text((x1 + 2, max(2, y1 - 12)), f"{d['label']} {d['conf'] * 100:.0f}%", fill=color)
-        draw.rectangle([0, 0, fw, 20], fill=(18, 22, 28))
-        hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
-        draw.text((6, 4), hdr, fill=(235, 240, 245))
         return np.asarray(im)
 
     def _worker_loop(self) -> None:

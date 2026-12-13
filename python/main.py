@@ -396,16 +396,21 @@ def stop_arm():
     state["arm_dir"] = [0, 0, 0]
     state["arm_mcu_sent"] = [0, 0, 0]
     state["arm_mcu_ts"] = 0.0
-    mcu("stop_motor_x")
-    mcu("stop_joint_za")
-    mcu("stop_motor_y")
+    mcu("stop_all")
 
 
 def _apply_arm_dirs(dir_b, dir_s, dir_e):
     """Send open-loop arm joint directions (-1, 0, 1) to the MCU only on change or keepalive."""
     now = time.monotonic()
     prev = state["arm_mcu_sent"]
-    need_keepalive = (dir_b != 0 or dir_s != 0 or dir_e != 0) and (now - state["arm_mcu_ts"] >= ARM_KEEPALIVE_S)
+    if dir_b == 0 and dir_s == 0 and dir_e == 0:
+        if any(prev):
+            state["arm_mcu_sent"] = [0, 0, 0]
+            state["arm_mcu_ts"] = now
+            mcu("stop_all")
+        return
+
+    need_keepalive = (now - state["arm_mcu_ts"] >= ARM_KEEPALIVE_S)
 
     send_b = (dir_b != prev[0]) or (need_keepalive and dir_b != 0)
     send_s = (dir_s != prev[1]) or (need_keepalive and dir_s != 0)
@@ -799,89 +804,170 @@ def compute_face_track_dirs(err_x, err_y, active_x=False, active_y=False, opts=N
     cfg = opts if isinstance(opts, dict) else {}
     enter_db = _clamp_num(cfg.get("deadzone"), 0.05, 0.45, 0.14)
     exit_db = min(0.55, enter_db + 0.04)
-    fine_band = max(exit_db + 0.05, 0.35)
+    mid_enter = min(0.50, enter_db + 0.02)
+    mid_exit = min(0.58, exit_db + 0.02)
     inv_x = -1 if bool(cfg.get("invertX", False)) else 1
     inv_y = -1 if bool(cfg.get("invertY", False)) else 1
-    tilt_axis = str(cfg.get("tiltAxis", "endEffector"))
+    inv_s = -1 if bool(cfg.get("invertShoulder", False)) else 1
+    tilt_axis = str(cfg.get("tiltAxis", "both"))
     if tilt_axis not in ("endEffector", "shoulder", "both"):
-        tilt_axis = "endEffector"
+        tilt_axis = "both"
 
     thresh_x = enter_db if active_x else exit_db
     thresh_y = enter_db if active_y else exit_db
     next_x = abs(err_x) > thresh_x
     next_y = abs(err_y) > thresh_y
-    pulse_on = (pulse_phase % 4) < 2
 
-    dir_b = 0
-    if next_x:
-        if abs(err_x) >= fine_band or pulse_on:
-            dir_b = (1 if err_x > 0.0 else -1) * inv_x
+    dir_b = ((1 if err_x > 0.0 else -1) * inv_x) if next_x else 0
 
-    dir_tilt = 0
-    if next_y:
-        if abs(err_y) >= fine_band or pulse_on:
-            # err_y < 0 means face is above frame center -> tilt up (+1).
-            dir_tilt = (-1 if err_y > 0.0 else 1) * inv_y
+    # err_y < 0 means face is above frame center -> tilt up (+1).
+    raw_up = (-1 if err_y > 0.0 else 1) if next_y else 0
+    if tilt_axis == "both":
+        # Middle joint (Shoulder Z+A) engages for noticeable vertical offset;
+        # Wrist (End Eff Y) engages across the full vertical band for crisp fine centering.
+        mid_thresh = mid_enter if active_y else mid_exit
+        dir_s = (raw_up * inv_s) if (next_y and abs(err_y) > mid_thresh) else 0
+        dir_e = (raw_up * inv_y) if next_y else 0
+    elif tilt_axis == "shoulder":
+        dir_s = (raw_up * inv_s) if next_y else 0
+        dir_e = 0
+    else:
+        dir_s = 0
+        dir_e = (raw_up * inv_y) if next_y else 0
 
-    dir_s = dir_tilt if tilt_axis in ("shoulder", "both") else 0
-    dir_e = dir_tilt if tilt_axis in ("endEffector", "both") else 0
     return dir_b, dir_s, dir_e, next_x, next_y
 
 
+def compute_face_track_motion(err_x, err_y, active_x=False, active_y=False, max_sps=50):
+    """Return adaptive (pulse_sps, pulse_s) for overshoot-free move-and-settle visual servoing."""
+    max_err = max(
+        abs(float(err_x)) if active_x else 0.0,
+        abs(float(err_y)) if active_y else 0.0,
+    )
+    if max_err <= 0.0:
+        return 14, 0.0
+    norm = max(0.0, min(1.0, (max_err - 0.14) / 0.65))
+    top_sps = max(16, min(45, int(round(max_sps))))
+    pulse_sps = int(round(14 + norm * (top_sps - 14)))
+    pulse_s = round(0.045 + norm * 0.085, 3)
+    return pulse_sps, pulse_s
+
+
+def _face_track_sleep(token, duration_s):
+    """Sleep up to `duration_s` in 15ms slices, returning False if cancelled."""
+    end_t = time.monotonic() + duration_s
+    while time.monotonic() < end_t:
+        time.sleep(min(0.015, max(0.0, end_t - time.monotonic())))
+        with lock:
+            if not state["face_track"] or state["face_track_token"] != token:
+                return False
+    return True
+
+
 def _run_face_track(token, opts):
-    """20 Hz eye-in-hand MediaPipe/BlazeFace visual servoing loop for the robotic arm."""
+    """Move-and-settle eye-in-hand MediaPipe/BlazeFace visual servoing loop (zero overshoot)."""
     active_x = False
     active_y = False
-    pulse_phase = 0
     last_push = 0.0
     last_status = None
+    last_frame_ts = 0.0
+    last_sent_sps = None
 
-    while True:
-        with lock:
-            if not state["face_track"] or state["face_track_token"] != token:
+    try:
+        while True:
+            with lock:
+                if not state["face_track"] or state["face_track_token"] != token:
+                    return
+                max_sps = config["armSpeedSps"]
+
+            tgt = vision.get_tracking_target() if vision is not None else {"mode": "off", "found": False, "ts": 0.0}
+            now = time.time()
+            ts = float(tgt.get("ts", 0.0))
+            fresh = tgt.get("mode") == "face" and (now - ts <= 0.65)
+
+            if not fresh or not tgt.get("found"):
+                active_x = False
+                active_y = False
+                dir_b, dir_s, dir_e = 0, 0, 0
+                status = "searching"
+                err_x, err_y = 0.0, 0.0
+                pulse_s = 0.0
+            elif ts <= last_frame_ts:
+                # Wait briefly for a fresh post-move detection frame instead of acting twice on an old frame.
+                if not _face_track_sleep(token, 0.02):
+                    return
+                continue
+            else:
+                last_frame_ts = ts
+                err_x = float(tgt.get("err_x", 0.0))
+                err_y = float(tgt.get("err_y", 0.0))
+                dir_b, dir_s, dir_e, active_x, active_y = compute_face_track_dirs(
+                    err_x, err_y, active_x=active_x, active_y=active_y, opts=opts
+                )
+                status = "tracking" if (active_x or active_y) else "centered"
+                pulse_sps, pulse_s = compute_face_track_motion(err_x, err_y, active_x, active_y, max_sps=max_sps)
+
+            now_mono = time.monotonic()
+            if status != last_status or (now_mono - last_push >= 0.12):
+                last_status = status
+                last_push = now_mono
+                _send_ui_safe("face_track_state", {
+                    "active": True,
+                    "status": status,
+                    "err_x": round(err_x, 3),
+                    "err_y": round(err_y, 3),
+                    "base": dir_b,
+                    "shoulder": dir_s,
+                    "endEffector": dir_e,
+                })
+
+            if dir_b == 0 and dir_s == 0 and dir_e == 0:
+                with lock:
+                    if not state["face_track"] or state["face_track_token"] != token:
+                        return
+                    state["arm_dir"] = [0, 0, 0]
+                    state["last_arm_cmd"] = time.time()
+                _apply_arm_dirs(0, 0, 0)
+                if not _face_track_sleep(token, 0.04):
+                    return
+                continue
+
+            # Apply adaptive stepper speed, pulse for pulse_s, then stop and wait for a new frame.
+            if last_sent_sps is None or abs(pulse_sps - last_sent_sps) >= 3:
+                mcu("set_arm_speed", pulse_sps)
+                last_sent_sps = pulse_sps
+
+            with lock:
+                if not state["face_track"] or state["face_track_token"] != token:
+                    return
+                state["arm_dir"] = [dir_b, dir_s, dir_e]
+                state["last_arm_cmd"] = time.time()
+            _apply_arm_dirs(dir_b, dir_s, dir_e)
+
+            if not _face_track_sleep(token, pulse_s):
                 return
 
-        tgt = vision.get_tracking_target() if vision is not None else {"mode": "off", "found": False, "ts": 0.0}
-        now = time.time()
-        fresh = tgt.get("mode") == "face" and (now - float(tgt.get("ts", 0.0)) <= 0.6)
+            with lock:
+                if not state["face_track"] or state["face_track_token"] != token:
+                    return
+                state["arm_dir"] = [0, 0, 0]
+                state["last_arm_cmd"] = time.time()
+            _apply_arm_dirs(0, 0, 0)
 
-        if not fresh or not tgt.get("found"):
-            active_x = False
-            active_y = False
-            dir_b, dir_s, dir_e = 0, 0, 0
-            status = "searching"
-            err_x, err_y = 0.0, 0.0
-        else:
-            err_x = float(tgt.get("err_x", 0.0))
-            err_y = float(tgt.get("err_y", 0.0))
-            dir_b, dir_s, dir_e, active_x, active_y = compute_face_track_dirs(
-                err_x, err_y, active_x=active_x, active_y=active_y, opts=opts, pulse_phase=pulse_phase
-            )
-            status = "tracking" if (active_x or active_y) else "centered"
-
+            # Wait up to 220 ms while stationary for the camera to observe the post-step frame.
+            move_done_ts = time.time()
+            wait_deadline = time.monotonic() + 0.22
+            while time.monotonic() < wait_deadline:
+                if not _face_track_sleep(token, 0.025):
+                    return
+                cur_tgt = vision.get_tracking_target() if vision is not None else {}
+                if float(cur_tgt.get("ts", 0.0)) > move_done_ts:
+                    break
+    finally:
         with lock:
-            if not state["face_track"] or state["face_track_token"] != token:
-                return
-            state["arm_dir"] = [dir_b, dir_s, dir_e]
-            state["last_arm_cmd"] = now
-        _apply_arm_dirs(dir_b, dir_s, dir_e)
-
-        now_mono = time.monotonic()
-        if status != last_status or (now_mono - last_push >= 0.12):
-            last_status = status
-            last_push = now_mono
-            _send_ui_safe("face_track_state", {
-                "active": True,
-                "status": status,
-                "err_x": round(err_x, 3),
-                "err_y": round(err_y, 3),
-                "base": dir_b,
-                "shoulder": dir_s,
-                "endEffector": dir_e,
-            })
-
-        pulse_phase = (pulse_phase + 1) % 4
-        time.sleep(0.05)
+            restore_sps = config["armSpeedSps"]
+        if last_sent_sps is not None and last_sent_sps != restore_sps:
+            mcu("set_arm_speed", restore_sps)
 
 
 def on_face_track(sid, data):
@@ -917,8 +1003,9 @@ def on_face_track(sid, data):
     vision.set_mode("face")
 
     opts = {
-        "tiltAxis": str(payload.get("tiltAxis", "endEffector")),
+        "tiltAxis": str(payload.get("tiltAxis", "both")),
         "invertX": bool(payload.get("invertX", False)),
+        "invertShoulder": bool(payload.get("invertShoulder", False)),
         "invertY": bool(payload.get("invertY", False)),
         "deadzone": payload.get("deadzone", 0.14),
     }

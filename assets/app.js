@@ -121,22 +121,24 @@
     const simToggle = document.getElementById('simToggle');
     const simLabel = document.getElementById('simLabel');
 
-    function syncArmViewportVisibility() {
-      const ac = document.getElementById('armCanvas');
-      const box = ac ? ac.closest('.viewport-box') : null;
-      if (box) box.hidden = !(isSimMode && !isConnected);
+    function resetArmSimPose() {
+      if (typeof armCur !== 'undefined') {
+        armCur.base = 90;
+        armCur.shoulder = 115;
+        armCur.endEffector = 75;
+      }
     }
 
     function setSimMode(enabled) {
       isSimMode = !!enabled;
       simToggle.classList.toggle('active', isSimMode);
       simLabel.textContent = isSimMode ? 'Sim Mode: ON' : 'Sim Mode: OFF';
-      syncArmViewportVisibility();
 
       if (isSimMode) {
         document.getElementById('toastAlert').classList.remove('show');
         logSerial('Sim Mode: ON — Rover, Robotic Arm & Stereo Depth/CNN sim enabled');
       } else if (!isConnected) {
+        resetArmSimPose();
         setRoverAuto(false, true);
         if (typeof setPersonFollow === 'function') setPersonFollow(false, true);
         stopSimWaypointMission(true);
@@ -184,7 +186,7 @@
       linkPill.classList.toggle('up', up);
       linkTxt.textContent = text;
       connectBtn.textContent = up ? 'Reconnect' : 'Connect UNO Q';
-      syncArmViewportVisibility();
+      if (up) resetArmSimPose();
     }
 
     socket.on('connect', () => {
@@ -840,12 +842,14 @@
     const faceTrackBtn = document.getElementById('faceTrackBtn');
     const faceTrackTiltEl = document.getElementById('faceTrackTilt');
     const faceTrackInvXEl = document.getElementById('faceTrackInvX');
+    const faceTrackInvMidEl = document.getElementById('faceTrackInvMid');
     const faceTrackInvYEl = document.getElementById('faceTrackInvY');
 
     function getFaceTrackOpts() {
       return {
-        tiltAxis: faceTrackTiltEl ? faceTrackTiltEl.value : 'endEffector',
+        tiltAxis: faceTrackTiltEl ? faceTrackTiltEl.value : 'both',
         invertX: !!(faceTrackInvXEl && faceTrackInvXEl.checked),
+        invertShoulder: !!(faceTrackInvMidEl && faceTrackInvMidEl.checked),
         invertY: !!(faceTrackInvYEl && faceTrackInvYEl.checked),
       };
     }
@@ -929,7 +933,7 @@
 
     if (armFaceTrackBtn) armFaceTrackBtn.addEventListener('click', () => setFaceTrack(!faceTrackActive));
     if (faceTrackBtn) faceTrackBtn.addEventListener('click', () => setFaceTrack(!faceTrackActive));
-    [faceTrackTiltEl, faceTrackInvXEl, faceTrackInvYEl].forEach(el => {
+    [faceTrackTiltEl, faceTrackInvXEl, faceTrackInvMidEl, faceTrackInvYEl].forEach(el => {
       if (!el) return;
       el.addEventListener('change', () => {
         if (faceTrackActive && isConnected) {
@@ -1593,15 +1597,16 @@
     }
 
     function drawArmCanvas() {
-      if (!(isSimMode && !isConnected)) return;
       const W = armCanvas.width, H = armCanvas.height;
       aCtx.clearRect(0, 0, W, H);
 
-      // Open-loop velocity integration (simulation mode only)
-      const armSpeedScale = Math.max(10, uiConfig.armSpeedSps || 50) / 50.0;
-      armCur.base = (armCur.base + armDir.base * 1.4 * armSpeedScale + 360) % 360;
-      armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.0 * armSpeedScale));
-      armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.2 * armSpeedScale));
+      // Animate virtual arm joints in simulation mode only; live hardware mode keeps a static arm graphic
+      if (isSimMode && !isConnected) {
+        const armSpeedScale = Math.max(10, uiConfig.armSpeedSps || 50) / 50.0;
+        armCur.base = (armCur.base + armDir.base * 1.4 * armSpeedScale + 360) % 360;
+        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.0 * armSpeedScale));
+        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.2 * armSpeedScale));
+      }
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
 
@@ -1889,11 +1894,10 @@
     function animateLoop() {
       updateLiveGPS();
       drawRoverCanvas();
-      if (isSimMode && !isConnected) drawArmCanvas();
+      drawArmCanvas();
       drawLeafCanvas();
       requestAnimationFrame(animateLoop);
     }
-    syncArmViewportVisibility();
     animateLoop();
 // ==================== SYSTEM RESOURCES LOGGER ====================
 (function () {

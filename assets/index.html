@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="libs/leaflet/leaflet.css">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 
@@ -133,7 +133,7 @@
           </div>
         </div>
 
-        <div class="viewport-box vp-arm" hidden>
+        <div class="viewport-box vp-arm">
           <canvas id="armCanvas" width="420" height="225"></canvas>
         </div>
 
@@ -231,13 +231,14 @@
               <div class="track-opts-row">
                 <label class="track-opt-lbl">Tilt:
                   <select id="faceTrackTilt" class="track-select">
-                    <option value="endEffector" selected>End Eff (Y)</option>
-                    <option value="shoulder">Shoulder (Z+A)</option>
-                    <option value="both">Both</option>
+                    <option value="both" selected>Mid + End Eff</option>
+                    <option value="shoulder">Mid (Z+A)</option>
+                    <option value="endEffector">End Eff (Y)</option>
                   </select>
                 </label>
-                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvX"> Inv X</label>
-                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvY"> Inv Y</label>
+                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvX"> Inv Base</label>
+                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvMid"> Inv Mid</label>
+                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvY"> Inv End</label>
               </div>
             </div>
           </div>
@@ -761,6 +762,6 @@
 
   <script src="libs/socket.io.min.js"></script>
   <script src="libs/leaflet/leaflet.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>
