@@ -214,6 +214,7 @@
     socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
     socket.on('waypoint_state', data => handleRemoteWaypointState(data));
     socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
+    socket.on('face_track_state', data => applyRemoteFaceTrack(data));
     socket.on('relay_state', data => applyRemoteRelay(data));
     socket.on('buzzer_state', data => applyRemoteBuzzer(data));
 
@@ -406,6 +407,7 @@
       setRoverAuto(false, true);
       stopSimWaypointMission(true);
       setArmAuto(false, true);
+      setFaceTrack(false, true);
       setRelay(false, true);
       setBuzzer(false, true);
       stopTimedDriveUI(true);
@@ -701,6 +703,7 @@
       clearTimeout(armAutoTimer);
       armAutoTimer = null;
       if (enabled && !requireActiveHardware()) return;
+      if (enabled && faceTrackActive) setFaceTrack(false, true);
       armAutoActive = !!enabled;
 
       if (armAutoActive) {
@@ -724,6 +727,110 @@
 
     document.getElementById('armAutoBtn').addEventListener('click', () => {
       setArmAuto(!armAutoActive);
+    });
+
+    // ---- Arm Eye-in-Hand Face Tracking ----
+    let faceTrackActive = false;
+    const armFaceTrackBtn = document.getElementById('armFaceTrackBtn');
+    const faceTrackBtn = document.getElementById('faceTrackBtn');
+    const faceTrackTiltEl = document.getElementById('faceTrackTilt');
+    const faceTrackInvXEl = document.getElementById('faceTrackInvX');
+    const faceTrackInvYEl = document.getElementById('faceTrackInvY');
+
+    function getFaceTrackOpts() {
+      return {
+        tiltAxis: faceTrackTiltEl ? faceTrackTiltEl.value : 'endEffector',
+        invertX: !!(faceTrackInvXEl && faceTrackInvXEl.checked),
+        invertY: !!(faceTrackInvYEl && faceTrackInvYEl.checked),
+      };
+    }
+
+    function updateFaceTrackUI(active, statusText = '') {
+      const a = !!active;
+      if (armFaceTrackBtn) {
+        armFaceTrackBtn.classList.toggle('active', a);
+        armFaceTrackBtn.textContent = a ? '⏹ Stop Face Track' : '🎯 Track Face';
+      }
+      if (faceTrackBtn) {
+        faceTrackBtn.classList.toggle('active', a);
+        faceTrackBtn.textContent = a ? '⏹ Tracking' : '🎯 Track';
+      }
+      if (!armAutoActive) {
+        const badge = document.getElementById('armAutoBadge');
+        const phase = document.getElementById('armAutoPhase');
+        const dot = document.getElementById('armDot');
+        const txt = document.getElementById('armStateTxt');
+        if (badge) {
+          badge.classList.toggle('active', a);
+          badge.textContent = a ? 'TRACK: ON' : 'AUTO: OFF';
+        }
+        if (phase) {
+          phase.textContent = a ? (statusText || 'Tracking face') : 'Ready for autonomous sweep or face tracking';
+        }
+        if (tabArmAuto) tabArmAuto.classList.toggle('auto-running', a);
+        dot.classList.toggle('green', a);
+        txt.textContent = a ? `Face Track · ${statusText || 'Active'}` : 'Manual';
+      }
+    }
+
+    function applyRemoteFaceTrack(data) {
+      if (!data) return;
+      faceTrackActive = !!data.active;
+      if (faceTrackActive) {
+        if (armTimer) { clearInterval(armTimer); armTimer = null; }
+        armDir.base = Number(data.base || 0);
+        armDir.shoulder = Number(data.shoulder || 0);
+        armDir.endEffector = Number(data.endEffector || 0);
+        updateArmDirUI();
+        syncArmKnobsToDir();
+        const st = data.status === 'centered'
+          ? 'Centered'
+          : (data.status === 'searching' ? 'Searching for face…' : 'Tracking face');
+        updateFaceTrackUI(true, st);
+      } else {
+        updateFaceTrackUI(false);
+        if (!armAutoActive && !activeArmSlider) stopArmLocal();
+      }
+    }
+
+    function setFaceTrack(enabled, silent = false) {
+      const next = !!enabled;
+      if (next && !requireActiveHardware()) return;
+      if (next && armAutoActive) setArmAuto(false, true);
+      faceTrackActive = next;
+
+      if (faceTrackActive) {
+        activeArmSlider = null;
+        if (armTimer) { clearInterval(armTimer); armTimer = null; }
+        if (feedMode !== 'face') setFeedMode('face');
+        if (isConnected) {
+          socket.emit('face_track', {
+            enabled: true,
+            feed_host: location.hostname,
+            ...getFaceTrackOpts(),
+          });
+          updateFaceTrackUI(true, 'Starting');
+        } else {
+          updateFaceTrackUI(true, 'Sim · Centered');
+        }
+        if (!silent) logSerial('Arm Face Track: ON');
+      } else {
+        if (isConnected && !silent) socket.emit('face_track', { enabled: false });
+        updateFaceTrackUI(false);
+        if (!armAutoActive) stopArmLocal();
+        if (!silent) logSerial('Arm Face Track: OFF');
+      }
+    }
+
+    if (armFaceTrackBtn) armFaceTrackBtn.addEventListener('click', () => setFaceTrack(!faceTrackActive));
+    if (faceTrackBtn) faceTrackBtn.addEventListener('click', () => setFaceTrack(!faceTrackActive));
+    [faceTrackTiltEl, faceTrackInvXEl, faceTrackInvYEl].forEach(el => {
+      if (!el) return;
+      el.addEventListener('change', () => {
+        if (faceTrackActive && isConnected) {
+          socket.emit('face_track', { enabled: true, feed_host: location.hostname, ...getFaceTrackOpts() });
+        }
+      });
     });
 
     // ---- Robotic Arm Relay (Toggle: pin 11, r 1 / r 0) ----
@@ -764,8 +871,8 @@
       updateArmDirUI();
       pushArmDir();
       const moving = armDir.base !== 0 || armDir.shoulder !== 0 || armDir.endEffector !== 0;
-      if (moving && !armTimer && !armAutoActive) armTimer = setInterval(pushArmDir, 400);
-      if ((!moving || armAutoActive) && armTimer) { clearInterval(armTimer); armTimer = null; }
+      if (moving && !armTimer && !armAutoActive && !faceTrackActive) armTimer = setInterval(pushArmDir, 400);
+      if ((!moving || armAutoActive || faceTrackActive) && armTimer) { clearInterval(armTimer); armTimer = null; }
     }
 
     function stopArmLocal() {
@@ -813,6 +920,7 @@
       track.addEventListener('pointerdown', (e) => {
         e.preventDefault();
         if (armAutoActive) setArmAuto(false);
+        if (faceTrackActive) setFaceTrack(false);
         if (track.setPointerCapture) track.setPointerCapture(e.pointerId);
         activeArmSlider = { key, track, knob };
         knob.classList.add('dragging');
@@ -838,6 +946,7 @@
         e.preventDefault();
         if (!requireActiveHardware()) return;
         if (armAutoActive) setArmAuto(false);
+        if (faceTrackActive) setFaceTrack(false);
         if (btn.setPointerCapture) btn.setPointerCapture(e.pointerId);
         document.querySelectorAll(`.arm-dir-btn[data-arm-axis="${axis}"]`).forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
@@ -873,6 +982,7 @@
     const yoloBtn = document.getElementById('yoloDetBtn');
     const yoloFilterBar = document.getElementById('yoloFilterBar');
     const leafCanvasEl = document.getElementById('leafCanvas');
+    const leafViewportEl = leafCanvasEl ? leafCanvasEl.closest('.viewport-box') : null;
     const camModeTxt = document.getElementById('camModeTxt');
 
     let feedMode = 'off'; // 'off' | 'live' | 'depth' | 'face' | 'yolo'
@@ -1002,6 +1112,7 @@
 
     function setFeedMode(mode) {
       if (mode === feedMode) mode = 'off';
+      if (mode !== 'face' && faceTrackActive) setFaceTrack(false, true);
       feedMode = mode;
 
       feedBtn.classList.toggle('active', mode === 'live');
@@ -1019,6 +1130,7 @@
       sendVisionMode(mode);
 
       if (mode === 'off') {
+        if (leafViewportEl) leafViewportEl.classList.remove('is-feed');
         leafCanvasEl.hidden = false;
         feedImg.hidden = true;
         feedImg.removeAttribute('src');
@@ -1043,6 +1155,7 @@
       }
 
       if (isSimMode && !isConnected) {
+        if (leafViewportEl) leafViewportEl.classList.remove('is-feed');
         leafCanvasEl.hidden = false;
         feedImg.hidden = true;
         feedImg.removeAttribute('src');
@@ -1051,6 +1164,7 @@
         camModeTxt.textContent = labels[mode] || 'Sim Vision';
         logSerial(`${labels[mode]}: ON`);
       } else {
+        if (leafViewportEl) leafViewportEl.classList.add('is-feed');
         leafCanvasEl.hidden = true;
         feedImg.hidden = false;
         const labels = { live: 'Live RGB Feed', depth: 'Stereo Depth Feed', face: 'MediaPipe Face', yolo: `YOLO (${yoloTarget})` };

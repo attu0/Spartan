@@ -128,8 +128,10 @@ state = {
     "last_arm_cmd": 0.0,
     "rover_auto": False,
     "arm_auto": False,
+    "face_track": False,
     "rover_auto_token": 0,
     "arm_auto_token": 0,
+    "face_track_token": 0,
     "timed_drive_active": False,
     "timed_drive_token": 0,
     "timed_left": 0.0,
@@ -590,6 +592,15 @@ def _cancel_waypoint_locked():
     return was_wp
 
 
+def _cancel_face_track_locked():
+    """Cancel active arm face tracking while holding `lock`."""
+    was_ft = state["face_track"]
+    if was_ft:
+        state["face_track"] = False
+        state["face_track_token"] += 1
+    return was_ft
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
@@ -623,6 +634,7 @@ def on_estop(sid, data):
         state["arm_auto_token"] += 1
         state["timed_drive_token"] += 1
         was_wp = _cancel_waypoint_locked()
+        was_ft = _cancel_face_track_locked()
         state["timed_left"] = 0.0
         state["timed_right"] = 0.0
         state["relay"] = False
@@ -634,6 +646,8 @@ def on_estop(sid, data):
         mcu("stop_all")
     _send_ui_safe("rover_auto_state", {"active": False})
     _send_ui_safe("arm_auto_state", {"active": False})
+    if was_ft:
+        _send_ui_safe("face_track_state", {"active": False, "status": "off"})
     _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "estop"})
@@ -650,6 +664,7 @@ def on_arm_dir(sid, data):
         dir_s = _dir_from_val(float(data.get("shoulder", 0)), deadband=db)
         dir_e = _dir_from_val(float(data.get("endEffector", 0)), deadband=db)
         was_auto = state["arm_auto"]
+        was_ft = _cancel_face_track_locked()
         if was_auto:
             state["arm_auto"] = False
             state["arm_auto_token"] += 1
@@ -659,6 +674,8 @@ def on_arm_dir(sid, data):
     _apply_arm_dirs(dir_b, dir_s, dir_e)
     if was_auto:
         _send_ui_safe("arm_auto_state", {"active": False})
+    if was_ft:
+        _send_ui_safe("face_track_state", {"active": False, "status": "off"})
 
 
 def on_rover_auto(sid, data):
@@ -718,11 +735,14 @@ def on_rover_auto(sid, data):
 def on_arm_auto(sid, data):
     enabled = bool((data or {}).get("enabled", False))
     with lock:
+        was_ft = _cancel_face_track_locked()
         state["arm_auto"] = enabled
         state["arm_auto_token"] += 1
         token = state["arm_auto_token"]
         if not enabled:
             stop_arm()
+    if was_ft:
+        _send_ui_safe("face_track_state", {"active": False, "status": "off"})
     if not enabled:
         _send_ui_safe("arm_auto_state", {"active": False})
         log("Robotic Arm Auto Sweep: OFF")
@@ -752,6 +772,138 @@ def on_arm_auto(sid, data):
         args=("arm_auto", "arm_auto_token", token, _build_arm_auto_steps, apply_step, refresh_ts, "arm_auto_state"),
         daemon=True,
     ).start()
+
+
+def compute_face_track_dirs(err_x, err_y, active_x=False, active_y=False, opts=None, pulse_phase=0):
+    """Map normalized face offset (err_x, err_y in [-1, 1]) to arm joint directions (-1, 0, 1)."""
+    cfg = opts if isinstance(opts, dict) else {}
+    enter_db = _clamp_num(cfg.get("deadzone"), 0.05, 0.45, 0.14)
+    exit_db = min(0.55, enter_db + 0.04)
+    fine_band = max(exit_db + 0.05, 0.35)
+    inv_x = -1 if bool(cfg.get("invertX", False)) else 1
+    inv_y = -1 if bool(cfg.get("invertY", False)) else 1
+    tilt_axis = str(cfg.get("tiltAxis", "endEffector"))
+    if tilt_axis not in ("endEffector", "shoulder", "both"):
+        tilt_axis = "endEffector"
+
+    thresh_x = enter_db if active_x else exit_db
+    thresh_y = enter_db if active_y else exit_db
+    next_x = abs(err_x) > thresh_x
+    next_y = abs(err_y) > thresh_y
+    pulse_on = (pulse_phase % 4) < 2
+
+    dir_b = 0
+    if next_x:
+        if abs(err_x) >= fine_band or pulse_on:
+            dir_b = (1 if err_x > 0.0 else -1) * inv_x
+
+    dir_tilt = 0
+    if next_y:
+        if abs(err_y) >= fine_band or pulse_on:
+            # err_y < 0 means face is above frame center -> tilt up (+1).
+            dir_tilt = (-1 if err_y > 0.0 else 1) * inv_y
+
+    dir_s = dir_tilt if tilt_axis in ("shoulder", "both") else 0
+    dir_e = dir_tilt if tilt_axis in ("endEffector", "both") else 0
+    return dir_b, dir_s, dir_e, next_x, next_y
+
+
+def _run_face_track(token, opts):
+    """20 Hz eye-in-hand MediaPipe/BlazeFace visual servoing loop for the robotic arm."""
+    active_x = False
+    active_y = False
+    pulse_phase = 0
+    last_push = 0.0
+    last_status = None
+
+    while True:
+        with lock:
+            if not state["face_track"] or state["face_track_token"] != token:
+                return
+
+        tgt = vision.get_tracking_target() if vision is not None else {"mode": "off", "found": False, "ts": 0.0}
+        now = time.time()
+        fresh = tgt.get("mode") == "face" and (now - float(tgt.get("ts", 0.0)) <= 0.6)
+
+        if not fresh or not tgt.get("found"):
+            active_x = False
+            active_y = False
+            dir_b, dir_s, dir_e = 0, 0, 0
+            status = "searching"
+            err_x, err_y = 0.0, 0.0
+        else:
+            err_x = float(tgt.get("err_x", 0.0))
+            err_y = float(tgt.get("err_y", 0.0))
+            dir_b, dir_s, dir_e, active_x, active_y = compute_face_track_dirs(
+                err_x, err_y, active_x=active_x, active_y=active_y, opts=opts, pulse_phase=pulse_phase
+            )
+            status = "tracking" if (active_x or active_y) else "centered"
+
+        with lock:
+            if not state["face_track"] or state["face_track_token"] != token:
+                return
+            state["arm_dir"] = [dir_b, dir_s, dir_e]
+            state["last_arm_cmd"] = now
+        _apply_arm_dirs(dir_b, dir_s, dir_e)
+
+        now_mono = time.monotonic()
+        if status != last_status or (now_mono - last_push >= 0.12):
+            last_status = status
+            last_push = now_mono
+            _send_ui_safe("face_track_state", {
+                "active": True,
+                "status": status,
+                "err_x": round(err_x, 3),
+                "err_y": round(err_y, 3),
+                "base": dir_b,
+                "shoulder": dir_s,
+                "endEffector": dir_e,
+            })
+
+        pulse_phase = (pulse_phase + 1) % 4
+        time.sleep(0.05)
+
+
+def on_face_track(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    enabled = bool(payload.get("enabled", False))
+
+    if enabled and vision is None:
+        _send_ui_safe("face_track_state", {"active": False, "status": "error", "error": "Vision unavailable"})
+        log("Face track unavailable: VisionController failed to load")
+        return
+
+    with lock:
+        was_auto = state["arm_auto"]
+        if was_auto:
+            state["arm_auto"] = False
+            state["arm_auto_token"] += 1
+        state["face_track"] = enabled
+        state["face_track_token"] += 1
+        token = state["face_track_token"]
+        if not enabled:
+            stop_arm()
+
+    if was_auto:
+        _send_ui_safe("arm_auto_state", {"active": False})
+
+    if not enabled:
+        _send_ui_safe("face_track_state", {"active": False, "status": "off"})
+        log("Arm Face Track: OFF")
+        return
+
+    if payload.get("feed_host"):
+        vision.set_feed_host(payload.get("feed_host"))
+    vision.set_mode("face")
+
+    opts = {
+        "tiltAxis": str(payload.get("tiltAxis", "endEffector")),
+        "invertX": bool(payload.get("invertX", False)),
+        "invertY": bool(payload.get("invertY", False)),
+        "deadzone": payload.get("deadzone", 0.14),
+    }
+    log(f"Arm Face Track: ON (tilt={opts['tiltAxis']})")
+    threading.Thread(target=_run_face_track, args=(token, opts), daemon=True).start()
 
 
 # ---------------- Leaf inference ----------------
@@ -834,6 +986,14 @@ def on_vision_mode(sid, data):
     target = str(payload.get("target", "all"))
     res = vision.set_mode(mode, target)
     log(f"Vision mode -> {res['mode']}" + (f" ({res['target']})" if res["mode"] == "yolo" else ""))
+    if res["mode"] != "face":
+        with lock:
+            was_ft = _cancel_face_track_locked()
+            if was_ft:
+                stop_arm()
+        if was_ft:
+            _send_ui_safe("face_track_state", {"active": False, "status": "off"})
+            log("Arm Face Track: OFF (vision mode changed)")
 
 
 def on_get_vision_state():
@@ -1284,6 +1444,7 @@ def on_route_delete(sid, data):
 
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
+                 ("face_track", on_face_track),
                  ("waypoint_mission", on_waypoint_mission),
                  ("route_list", on_route_list), ("route_save", on_route_save),
                  ("route_load", on_route_load), ("route_delete", on_route_delete),
@@ -1328,11 +1489,12 @@ def start_standalone_depth_server():
     mr = cv2.initUndistortRectifyMap(K2s, c["D2"], c["R2"], P2s, (w, h), cv2.CV_16SC2)
     f = float(P1s[0, 0])
     B = float(-P2s[0, 3] / P2s[0, 0])
-    nd = 32
+    nd = 48
+    bs = 7
     sgbm = cv2.StereoSGBM_create(
-        minDisparity=0, numDisparities=nd, blockSize=5,
-        P1=8 * 3 * 25, P2=32 * 3 * 25, disp12MaxDiff=1,
-        uniquenessRatio=10, speckleWindowSize=100, speckleRange=2,
+        minDisparity=0, numDisparities=nd, blockSize=bs,
+        preFilterCap=31, P1=8 * 3 * bs * bs, P2=32 * 3 * bs * bs, disp12MaxDiff=1,
+        uniquenessRatio=12, speckleWindowSize=150, speckleRange=1,
         mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
     )
 
@@ -1348,6 +1510,7 @@ def start_standalone_depth_server():
         if not cap.isOpened():
             log("Standalone depth: cannot open stereo camera")
             return
+        disp_ema = None
         while True:
             ok, frame = cap.read()
             if not ok:
@@ -1355,14 +1518,39 @@ def start_standalone_depth_server():
                 continue
             L = cv2.remap(cv2.resize(frame[:, :W], (w, h), interpolation=cv2.INTER_AREA), *ml, cv2.INTER_LINEAR)
             R = cv2.remap(cv2.resize(frame[:, W:], (w, h), interpolation=cv2.INTER_AREA), *mr, cv2.INTER_LINEAR)
-            disp = sgbm.compute(
-                cv2.cvtColor(L, cv2.COLOR_BGR2GRAY),
-                cv2.cvtColor(R, cv2.COLOR_BGR2GRAY),
-            ).astype(np.float32) / 16.0
-            vis = cv2.applyColorMap(
-                cv2.convertScaleAbs(np.clip(disp, 0, nd), alpha=255.0 / nd), cv2.COLORMAP_JET
+            gL = cv2.GaussianBlur(cv2.cvtColor(L, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+            gR = cv2.GaussianBlur(cv2.cvtColor(R, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+            disp = sgbm.compute(gL, gR).astype(np.float32) / 16.0
+            disp[:, :nd] = 0.0
+            disp[disp <= 1.0] = 0.0
+            disp = cv2.medianBlur(disp, 3)
+
+            if disp_ema is None or disp_ema.shape != disp.shape:
+                disp_ema = disp.copy()
+            else:
+                valid_cur = disp > 1.0
+                valid_prev = disp_ema > 1.0
+                both = valid_cur & valid_prev
+                disp_ema[both] = 0.45 * disp[both] + 0.55 * disp_ema[both]
+                only_cur = valid_cur & ~valid_prev
+                disp_ema[only_cur] = disp[only_cur]
+                disp_ema[~valid_cur] = 0.0
+            disp = disp_ema
+
+            disp_vis = disp.copy()
+            invalid = disp_vis <= 1.0
+            if np.any(invalid):
+                fill = cv2.dilate(disp_vis, np.ones((5, 5), np.uint8))
+                disp_vis[invalid] = fill[invalid]
+            disp_vis = cv2.medianBlur(disp_vis, 3)
+
+            vis_full = cv2.applyColorMap(
+                cv2.convertScaleAbs(np.clip(disp_vis, 0, nd), alpha=255.0 / nd), cv2.COLORMAP_JET
             )
-            vis[disp <= 1.0] = 0
+            crop_w = max(16, w - nd)
+            crop_h = max(16, int(round(crop_w * h / w)))
+            y0 = max(0, (h - crop_h) // 2)
+            vis = vis_full[y0:y0 + crop_h, nd:w].copy()
 
             valid = disp > 1.0
             stats = {"center_m": None, "min_m": None, "mean_m": None, "ts": time.time()}
@@ -1379,7 +1567,9 @@ def start_standalone_depth_server():
                 roi_v = roi[(roi > 0.3) & (roi < 5.0)]
                 if len(roi_v) > 0:
                     stats["center_m"] = round(float(np.median(roi_v)), 3)
-                cv2.drawMarker(vis, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
+                mx = max(0, min(vis.shape[1] - 1, cx - nd))
+                my = max(0, min(vis.shape[0] - 1, cy - y0))
+                cv2.drawMarker(vis, (mx, my), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
 
             _, jpg_rgb = cv2.imencode(".jpg", L, [cv2.IMWRITE_JPEG_QUALITY, 80])
             _, jpg_dep = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 80])

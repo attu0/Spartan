@@ -9,7 +9,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 ARGS = [
     ("device", "-1", int),                       # -1 = auto-detect "CCB Camera"
     ("scale", "0.25", float),
-    ("num_disp", "32", int),
+    ("num_disp", "48", int),
     ("stride", "1", int),
     ("max_rate", "10.0", float),
     ("z_min", "0.3", float),

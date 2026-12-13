@@ -235,6 +235,7 @@ class _LocalMediaPipeFace:
             x2 = max(x1, min(fw, int(round(b.origin_x + b.width))))
             y2 = max(y1, min(fh, int(round(b.origin_y + b.height))))
             dets.append({"label": "face", "class_id": 0, "conf": score, "bbox": (x1, y1, x2, y2)})
+        dets.sort(key=lambda d: (d["bbox"][2] - d["bbox"][0]) * (d["bbox"][3] - d["bbox"][1]) * d["conf"], reverse=True)
         return dets
 
     def close(self) -> None:
@@ -325,6 +326,7 @@ class _LocalTFLiteBlazeFace:
             bx2 = max(bx1, min(fw, int(round(float(x1[idx] + w[idx])))))
             by2 = max(by1, min(fh, int(round(float(y1[idx] + h[idx])))))
             dets.append({"label": "face", "class_id": 0, "conf": float(s[idx]), "bbox": (bx1, by1, bx2, by2)})
+        dets.sort(key=lambda d: (d["bbox"][2] - d["bbox"][0]) * (d["bbox"][3] - d["bbox"][1]) * d["conf"], reverse=True)
         return dets
 
     def close(self) -> None:
@@ -439,6 +441,17 @@ class VisionController:
 
         self._frame_lock = threading.Lock()
         self._latest_jpg: bytes | None = None
+        self._target: dict[str, Any] = {
+            "mode": "off",
+            "found": False,
+            "err_x": 0.0,
+            "err_y": 0.0,
+            "area": 0.0,
+            "conf": 0.0,
+            "fw": 0,
+            "fh": 0,
+            "ts": 0.0,
+        }
         self._stats: dict[str, Any] = {
             "mode": "off",
             "target": "all",
@@ -459,6 +472,10 @@ class VisionController:
     def get_latest_snapshot(self) -> tuple[dict[str, Any], bytes | None]:
         with self._frame_lock:
             return dict(self._stats), self._latest_jpg
+
+    def get_tracking_target(self) -> dict[str, Any]:
+        with self._frame_lock:
+            return dict(self._target)
 
     def stop(self) -> None:
         self._stop.set()
@@ -638,6 +655,10 @@ class VisionController:
                 x1, y1, x2, y2 = d["bbox"]
                 color = (0, 255, 0) if i == 0 else (0, 180, 255)
                 cv2.rectangle(bgr, (x1, y1), (x2, y2), color, 2)
+                if i == 0 and mode == "face":
+                    tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                    cv2.line(bgr, (cx, cy), (tx, ty), (0, 255, 0), 1, cv2.LINE_AA)
+                    cv2.circle(bgr, (tx, ty), 4, (0, 255, 0), -1)
                 txt = f"{d['label']} {d['conf'] * 100:.0f}%"
                 cv2.putText(bgr, txt, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
             hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
@@ -653,6 +674,9 @@ class VisionController:
             x1, y1, x2, y2 = d["bbox"]
             color = (16, 185, 129) if i == 0 else (56, 189, 248)
             draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+            if i == 0 and mode == "face":
+                tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                draw.line([(cx, cy), (tx, ty)], fill=color, width=1)
             draw.text((x1 + 2, max(2, y1 - 12)), f"{d['label']} {d['conf'] * 100:.0f}%", fill=color)
         draw.rectangle([0, 0, fw, 20], fill=(18, 22, 28))
         hdr = f"{'FACE' if mode == 'face' else f'YOLO ({target})'} | {len(dets)} det | {ms:.0f}ms"
@@ -675,6 +699,7 @@ class VisionController:
                 self._unload_detector()
                 with self._frame_lock:
                     self._latest_jpg = None
+                    self._target = {"mode": "off", "found": False, "err_x": 0.0, "err_y": 0.0, "area": 0.0, "conf": 0.0, "fw": 0, "fh": 0, "ts": time.time()}
                     self._stats = {"mode": "off", "target": target, "count": 0, "labels": [], "ms": 0.0, "error": None, "ts": time.time()}
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()
@@ -729,20 +754,43 @@ class VisionController:
                 err = str(e)
             ms = (time.perf_counter() - t0) * 1000.0
 
+            fh, fw = frame_rgb.shape[:2]
+            now_ts = time.time()
+            if dets:
+                bx1, by1, bx2, by2 = dets[0]["bbox"]
+                cx_t, cy_t = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+                tgt_info = {
+                    "mode": mode,
+                    "found": True,
+                    "err_x": round((cx_t - fw * 0.5) / max(1.0, fw * 0.5), 4),
+                    "err_y": round((cy_t - fh * 0.5) / max(1.0, fh * 0.5), 4),
+                    "area": round(((bx2 - bx1) * (by2 - by1)) / max(1.0, float(fw * fh)), 4),
+                    "conf": round(float(dets[0]["conf"]), 3),
+                    "fw": fw,
+                    "fh": fh,
+                    "ts": now_ts,
+                }
+            else:
+                tgt_info = {
+                    "mode": mode, "found": False, "err_x": 0.0, "err_y": 0.0,
+                    "area": 0.0, "conf": 0.0, "fw": fw, "fh": fh, "ts": now_ts,
+                }
+
             annotated = self._draw_overlay(frame_rgb, dets, mode, target, ms)
             jpg = _encode_jpeg(annotated, quality=80)
-            if jpg:
-                with self._frame_lock:
+            with self._frame_lock:
+                self._target = tgt_info
+                if jpg:
                     self._latest_jpg = jpg
-                    self._stats = {
-                        "mode": mode,
-                        "target": target,
-                        "count": len(dets),
-                        "labels": [d["label"] for d in dets[:6]],
-                        "ms": round(ms, 1),
-                        "error": err,
-                        "ts": time.time(),
-                    }
+                self._stats = {
+                    "mode": mode,
+                    "target": target,
+                    "count": len(dets),
+                    "labels": [d["label"] for d in dets[:6]],
+                    "ms": round(ms, 1),
+                    "error": err,
+                    "ts": now_ts,
+                }
             time.sleep(0.06)
 
         if reader is not None:

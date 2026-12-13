@@ -30,7 +30,7 @@ class StereoNode(Node):
             get_package_share_directory("spartan_depth_cam"), "config", "stereo_calib.npz")
         device = int(dp("device", -1).value)          # -1 = find "CCB Camera" by name
         self.s = float(dp("scale", 0.25).value)       # processing scale, 1.0 = full res
-        self.nd = int(dp("num_disp", 32).value)       # multiple of 16
+        self.nd = int(dp("num_disp", 48).value)       # multiple of 16 (48 covers down to ~0.34m)
         self.st = int(dp("stride", 1).value)          # point-cloud decimation
         self.zmin = float(dp("z_min", 0.3).value)
         self.zmax = float(dp("z_max", 5.0).value)
@@ -64,12 +64,13 @@ class StereoNode(Node):
             f"{self.w}x{self.h} per eye, baseline {self.B:.4f} m, f {self.f:.1f}px, "
             f"max {1.0 / self.min_dt:.1f} Hz")
 
-        bs = 5
+        bs = 7
         self.sgbm = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=self.nd, blockSize=bs,
-            P1=8 * 3 * bs * bs, P2=32 * 3 * bs * bs, disp12MaxDiff=1,
-            uniquenessRatio=10, speckleWindowSize=100, speckleRange=2,
+            preFilterCap=31, P1=8 * 3 * bs * bs, P2=32 * 3 * bs * bs, disp12MaxDiff=1,
+            uniquenessRatio=12, speckleWindowSize=150, speckleRange=1,
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+        self._disp_ema = None
 
         self.cap, dev = open_stereo(cv2, device, self.W, self.H)
         self.get_logger().info(f"camera opened on {dev}")
@@ -117,8 +118,24 @@ class StereoNode(Node):
         R = cv2.resize(frame[:, self.W:], size, interpolation=cv2.INTER_AREA)
         L = cv2.remap(L, *self.ml, cv2.INTER_LINEAR)
         R = cv2.remap(R, *self.mr, cv2.INTER_LINEAR)
-        disp = self.sgbm.compute(cv2.cvtColor(L, cv2.COLOR_BGR2GRAY),
-                                 cv2.cvtColor(R, cv2.COLOR_BGR2GRAY)).astype(np.float32) / 16.0
+        gL = cv2.GaussianBlur(cv2.cvtColor(L, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+        gR = cv2.GaussianBlur(cv2.cvtColor(R, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+        disp = self.sgbm.compute(gL, gR).astype(np.float32) / 16.0
+        disp[:, :self.nd] = 0.0
+        disp[disp <= 1.0] = 0.0
+        disp = cv2.medianBlur(disp, 3)
+
+        if self._disp_ema is None or self._disp_ema.shape != disp.shape:
+            self._disp_ema = disp.copy()
+        else:
+            valid_cur = disp > 1.0
+            valid_prev = self._disp_ema > 1.0
+            both = valid_cur & valid_prev
+            self._disp_ema[both] = 0.45 * disp[both] + 0.55 * self._disp_ema[both]
+            only_cur = valid_cur & ~valid_prev
+            self._disp_ema[only_cur] = disp[only_cur]
+            self._disp_ema[~valid_cur] = 0.0
+        disp = self._disp_ema
 
         for info in (self.info_l, self.info_r):
             info.header.stamp, info.header.frame_id = stamp, self.frame
@@ -127,9 +144,19 @@ class StereoNode(Node):
         self.pub_il.publish(self.info_l)
         self.pub_ir.publish(self.info_r)
 
-        vis = cv2.applyColorMap(
-            cv2.convertScaleAbs(np.clip(disp, 0, self.nd), alpha=255.0 / self.nd), cv2.COLORMAP_JET)
-        vis[disp <= 1.0] = 0
+        disp_vis = disp.copy()
+        invalid = disp_vis <= 1.0
+        if np.any(invalid):
+            fill = cv2.dilate(disp_vis, np.ones((5, 5), np.uint8))
+            disp_vis[invalid] = fill[invalid]
+        disp_vis = cv2.medianBlur(disp_vis, 3)
+
+        vis_full = cv2.applyColorMap(
+            cv2.convertScaleAbs(np.clip(disp_vis, 0, self.nd), alpha=255.0 / self.nd), cv2.COLORMAP_JET)
+        crop_w = max(16, self.w - self.nd)
+        crop_h = max(16, int(round(crop_w * self.h / self.w)))
+        y0 = max(0, (self.h - crop_h) // 2)
+        vis = vis_full[y0:y0 + crop_h, self.nd:self.w].copy()
 
         # Compute depth estimation summary (center target, nearest object, mean scene depth)
         valid_mask = disp > 1.0
@@ -147,7 +174,9 @@ class StereoNode(Node):
             roi_valid = roi[(roi > self.zmin) & (roi < self.zmax)]
             if len(roi_valid) > 0:
                 stats["center_m"] = round(float(np.median(roi_valid)), 3)
-            cv2.drawMarker(vis, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
+            mx = max(0, min(vis.shape[1] - 1, cx - self.nd))
+            my = max(0, min(vis.shape[0] - 1, cy - y0))
+            cv2.drawMarker(vis, (mx, my), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
             if stats["center_m"] is not None:
                 cv2.putText(
                     vis, f"Z: {stats['center_m']:.2f} m", (8, 20),

@@ -214,14 +214,28 @@
             </div>
           </div>
 
-          <!-- Mode C: Autonomous Sweep -->
+          <!-- Mode C: Autonomous Sweep & Face Tracking -->
           <div class="sub-box arm-tab-box" id="armAutoContainer">
             <div class="auto-panel-layout">
               <div class="auto-status-row">
                 <span class="auto-badge" id="armAutoBadge">AUTO: OFF</span>
-                <span class="auto-phase-txt" id="armAutoPhase">Ready for autonomous sweep</span>
+                <span class="auto-phase-txt" id="armAutoPhase">Ready for autonomous sweep or face tracking</span>
               </div>
-              <button class="btn-auto-toggle" id="armAutoBtn">🤖 Start Auto Sweep</button>
+              <div class="auto-btn-row">
+                <button class="btn-auto-toggle" id="armAutoBtn">🤖 Start Auto Sweep</button>
+                <button class="btn-auto-toggle" id="armFaceTrackBtn" title="Track detected face using camera on end effector">🎯 Track Face</button>
+              </div>
+              <div class="track-opts-row">
+                <label class="track-opt-lbl">Tilt:
+                  <select id="faceTrackTilt" class="track-select">
+                    <option value="endEffector" selected>End Eff (Y)</option>
+                    <option value="shoulder">Shoulder (Z+A)</option>
+                    <option value="both">Both</option>
+                  </select>
+                </label>
+                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvX"> Inv X</label>
+                <label class="track-opt-lbl"><input type="checkbox" id="faceTrackInvY"> Inv Y</label>
+              </div>
             </div>
           </div>
         </div>
@@ -239,6 +253,7 @@
             <button class="btn-secondary" id="liveFeedBtn" title="Show the live RGB stereo camera feed">📹 Live</button>
             <button class="btn-secondary" id="depthFeedBtn" title="Show the live stereo depth estimation feed">🌊 Depth</button>
             <button class="btn-secondary" id="faceDetBtn" title="MediaPipe Face Detection on live camera feed">👤 Face</button>
+            <button class="btn-secondary" id="faceTrackBtn" title="Track detected face with the robotic arm">🎯 Track</button>
             <button class="btn-secondary" id="yoloDetBtn" title="YOLO Object Detection on live camera feed">🎯 YOLO</button>
             <label class="btn-secondary" style="cursor:pointer;">
               Upload<input type="file" id="leafUpload" accept="image/*" style="display:none;" />
