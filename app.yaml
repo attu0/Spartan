@@ -1,6 +1,6 @@
 name: Spartan
-description: using cnc shiled and uno q
+description: Autonomous Track based rover with robotic arm for plant disease detection and precision pesticide spraying
 ports: []
 bricks:
-- arduino:web_ui: {}
-icon: 😀
+  - arduino:web_ui: {}
+icon: 🦾
