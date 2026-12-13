@@ -107,14 +107,17 @@
             </div>
           </div>
 
-          <!-- Mode C: Autonomous Patrol -->
+          <!-- Mode C: Autonomous Patrol & Person Following -->
           <div class="sub-box" id="autoContainer">
             <div class="auto-panel-layout">
               <div class="auto-status-row">
                 <span class="auto-badge" id="roverAutoBadge">AUTO: OFF</span>
-                <span class="auto-phase-txt" id="roverAutoPhase">Ready for autonomous patrol</span>
+                <span class="auto-phase-txt" id="roverAutoPhase">Ready for autonomous patrol or person follow</span>
               </div>
-              <button class="btn-auto-toggle" id="roverAutoBtn">🤖 Start Auto Patrol</button>
+              <div class="auto-btn-row">
+                <button class="btn-auto-toggle" id="roverAutoBtn">🤖 Start Auto Patrol</button>
+                <button class="btn-auto-toggle" id="roverFollowBtn" title="Follow detected person using YOLO + stereo depth">🚶 Follow Person</button>
+              </div>
             </div>
           </div>
         </div>
@@ -130,7 +133,7 @@
           </div>
         </div>
 
-        <div class="viewport-box vp-arm">
+        <div class="viewport-box vp-arm" hidden>
           <canvas id="armCanvas" width="420" height="225"></canvas>
         </div>
 
@@ -255,6 +258,7 @@
             <button class="btn-secondary" id="faceDetBtn" title="MediaPipe Face Detection on live camera feed">👤 Face</button>
             <button class="btn-secondary" id="faceTrackBtn" title="Track detected face with the robotic arm">🎯 Track</button>
             <button class="btn-secondary" id="yoloDetBtn" title="YOLO Object Detection on live camera feed">🎯 YOLO</button>
+            <button class="btn-secondary" id="personFollowBtn" title="Follow detected person with the rover">🚶 Follow</button>
             <label class="btn-secondary" style="cursor:pointer;">
               Upload<input type="file" id="leafUpload" accept="image/*" style="display:none;" />
             </label>
@@ -265,6 +269,7 @@
         <div class="yolo-filter-bar" id="yoloFilterBar" hidden>
           <span class="yolo-filter-lbl">COCO:</span>
           <button class="yolo-opt active" data-yolo-target="all">All</button>
+          <button class="yolo-opt" data-yolo-target="person">person</button>
           <button class="yolo-opt" data-yolo-target="potted plant">potted plant</button>
           <button class="yolo-opt" data-yolo-target="bottle">bottle</button>
         </div>

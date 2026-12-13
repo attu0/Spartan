@@ -1314,14 +1314,14 @@
     /* ---- Live feed + Depth feed + CNN result ---- */
     .vp-leaf.is-feed { height: auto; aspect-ratio: 16 / 9; }
     .viewport-box img#liveFeedImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: var(--bg-viewport); }
-    .viewport-box canvas[hidden], .viewport-box img[hidden], .feed-status[hidden] { display: none !important; }
+    .viewport-box[hidden], .viewport-box canvas[hidden], .viewport-box img[hidden], .feed-status[hidden] { display: none !important; }
     .feed-status {
       position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
       padding: 8px; text-align: center; font-family: 'IBM Plex Mono', monospace; font-size: 11px;
       color: #E2E8F0; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.6);
     }
     #liveFeedBtn.active, #depthFeedBtn.active, #faceDetBtn.active, #yoloDetBtn.active { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); background: var(--arduino-teal-dim); }
-    #faceTrackBtn.active { border-color: var(--status-green); color: var(--status-green); background: rgba(16, 185, 129, 0.14); }
+    #faceTrackBtn.active, #personFollowBtn.active { border-color: var(--status-green); color: var(--status-green); background: rgba(16, 185, 129, 0.14); }
     .vp-depth-overlay { top: auto; bottom: 7px; }
     .cnn-grid { grid-template-columns: 96px 1fr; gap: 12px; align-items: center; }
     .report-actions-col {

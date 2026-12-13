@@ -129,9 +129,11 @@ state = {
     "rover_auto": False,
     "arm_auto": False,
     "face_track": False,
+    "person_follow": False,
     "rover_auto_token": 0,
     "arm_auto_token": 0,
     "face_track_token": 0,
+    "person_follow_token": 0,
     "timed_drive_active": False,
     "timed_drive_token": 0,
     "timed_left": 0.0,
@@ -601,12 +603,22 @@ def _cancel_face_track_locked():
     return was_ft
 
 
+def _cancel_person_follow_locked():
+    """Cancel active rover person following while holding `lock`."""
+    was_pf = state["person_follow"]
+    if was_pf:
+        state["person_follow"] = False
+        state["person_follow_token"] += 1
+    return was_pf
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
         was_wp = _cancel_waypoint_locked()
+        was_pf = _cancel_person_follow_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -623,6 +635,8 @@ def on_drive(sid, data):
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "manual_override"})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
 
 
 def on_estop(sid, data):
@@ -635,6 +649,7 @@ def on_estop(sid, data):
         state["timed_drive_token"] += 1
         was_wp = _cancel_waypoint_locked()
         was_ft = _cancel_face_track_locked()
+        was_pf = _cancel_person_follow_locked()
         state["timed_left"] = 0.0
         state["timed_right"] = 0.0
         state["relay"] = False
@@ -648,6 +663,8 @@ def on_estop(sid, data):
     _send_ui_safe("arm_auto_state", {"active": False})
     if was_ft:
         _send_ui_safe("face_track_state", {"active": False, "status": "off"})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
     _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "estop"})
@@ -691,6 +708,7 @@ def on_rover_auto(sid, data):
     with lock:
         was_timed = state["timed_drive_active"]
         was_wp = _cancel_waypoint_locked()
+        was_pf = _cancel_person_follow_locked()
         if was_timed:
             state["timed_drive_active"] = False
             state["timed_drive_token"] += 1
@@ -703,6 +721,8 @@ def on_rover_auto(sid, data):
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "auto_patrol"})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
     if not enabled:
         _send_ui_safe("rover_auto_state", {"active": False})
         log("Rover Auto Patrol: OFF")
@@ -994,6 +1014,14 @@ def on_vision_mode(sid, data):
         if was_ft:
             _send_ui_safe("face_track_state", {"active": False, "status": "off"})
             log("Arm Face Track: OFF (vision mode changed)")
+    if res["mode"] != "yolo" or res["target"] != "person":
+        with lock:
+            was_pf = _cancel_person_follow_locked()
+            if was_pf:
+                stop_motors()
+        if was_pf:
+            _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+            log("Rover Person Follow: OFF (vision mode changed)")
 
 
 def on_get_vision_state():
@@ -1074,6 +1102,7 @@ def on_timed_drive(sid, data):
     with lock:
         was_auto = state["rover_auto"]
         was_wp = _cancel_waypoint_locked()
+        was_pf = _cancel_person_follow_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -1097,6 +1126,8 @@ def on_timed_drive(sid, data):
         _send_ui_safe("rover_auto_state", {"active": False})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "timed_drive"})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
 
     if left_pwm == 0 and right_pwm == 0:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
@@ -1372,6 +1403,7 @@ def on_waypoint_mission(sid, data):
     with lock:
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
+        was_pf = _cancel_person_follow_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -1388,6 +1420,8 @@ def on_waypoint_mission(sid, data):
         _send_ui_safe("rover_auto_state", {"active": False})
     if was_timed:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
 
     log(f"Waypoint mission started ({len(waypoints)} points)")
     threading.Thread(
@@ -1442,9 +1476,163 @@ def on_route_delete(sid, data):
         _send_ui_safe("route_delete_result", {"ok": False, "error": str(e)})
 
 
+def compute_person_follow_cmd(err_x, h_frac, min_depth_m=None, opts=None):
+    """Compute differential-drive (linear, angular, status) to follow a detected person safely."""
+    cfg = opts if isinstance(opts, dict) else {}
+    deadzone = _clamp_num(cfg.get("deadzone"), 0.05, 0.35, 0.12)
+    pivot_thresh = _clamp_num(cfg.get("pivotThresh"), 0.25, 0.85, 0.45)
+    follow_speed = _clamp_num(cfg.get("followSpeed"), 0.2, 1.0, 0.55)
+    turn_speed = _clamp_num(cfg.get("turnSpeed"), 0.2, 1.0, 0.55)
+    steer_kp = _clamp_num(cfg.get("steerKp"), 0.2, 1.5, 0.85)
+    stop_dist_m = _clamp_num(cfg.get("stopDistM"), 0.4, 2.5, 0.85)
+    hold_h_frac = _clamp_num(cfg.get("holdHFrac"), 0.35, 0.90, 0.62)
+    inv_x = -1 if bool(cfg.get("invertX", False)) else 1
+
+    ex = max(-1.0, min(1.0, float(err_x))) * inv_x
+    hf = max(0.0, min(1.0, float(h_frac)))
+
+    # Positive err_x (person right of center) -> negative angular turns RIGHT.
+    if abs(ex) <= deadzone:
+        angular = 0.0
+    elif abs(ex) >= pivot_thresh:
+        angular = -turn_speed if ex > 0.0 else turn_speed
+    else:
+        angular = max(-turn_speed, min(turn_speed, -ex * steer_kp))
+
+    depth_too_close = (min_depth_m is not None) and math.isfinite(float(min_depth_m)) and (float(min_depth_m) < stop_dist_m)
+    size_too_close = hf >= hold_h_frac
+
+    if depth_too_close or size_too_close:
+        linear = 0.0
+        status = "turning" if angular != 0.0 else "holding"
+    elif abs(ex) >= pivot_thresh:
+        linear = 0.0
+        status = "turning"
+    else:
+        turn_scale = 1.0 - 0.5 * min(1.0, abs(ex) / pivot_thresh)
+        linear = round(max(0.20, min(1.0, follow_speed * turn_scale)), 3)
+        status = "following"
+
+    return {
+        "linear": round(linear, 3),
+        "angular": round(angular, 3),
+        "status": status,
+    }
+
+
+def _run_person_follow(token, opts):
+    """15 Hz YOLO ('person') + stereo-depth safety following loop on the UNO Q."""
+    last_push = 0.0
+    last_status = None
+
+    while True:
+        with lock:
+            if not state["person_follow"] or state["person_follow_token"] != token:
+                return
+
+        tgt = vision.get_tracking_target() if vision is not None else {"mode": "off", "found": False, "ts": 0.0}
+        now = time.time()
+        fresh = (
+            tgt.get("mode") == "yolo"
+            and tgt.get("target") == "person"
+            and (now - float(tgt.get("ts", 0.0)) <= 0.65)
+        )
+
+        depth = vision.get_depth_stats() if (vision is not None and fresh and tgt.get("found")) else {}
+        min_m = depth.get("min_m") if (now - float(depth.get("ts", 0.0)) <= 1.0) else None
+
+        if not fresh or not tgt.get("found"):
+            lin, ang, status = 0.0, 0.0, "searching"
+            err_x, h_frac = 0.0, 0.0
+        else:
+            err_x = float(tgt.get("err_x", 0.0))
+            h_frac = float(tgt.get("h_frac", 0.0))
+            cmd = compute_person_follow_cmd(err_x, h_frac, min_depth_m=min_m, opts=opts)
+            lin, ang, status = cmd["linear"], cmd["angular"], cmd["status"]
+
+        with lock:
+            if not state["person_follow"] or state["person_follow_token"] != token:
+                return
+            state["linear"] = lin
+            state["angular"] = ang
+            state["last_cmd"] = now
+            apply_drive()
+            pwm_l, pwm_r = wheel_pwms(lin, ang)
+
+        now_mono = time.monotonic()
+        if status != last_status or (now_mono - last_push >= 0.15):
+            last_status = status
+            last_push = now_mono
+            _send_ui_safe("person_follow_state", {
+                "active": True,
+                "status": status,
+                "err_x": round(err_x, 3),
+                "h_frac": round(h_frac, 3),
+                "min_m": min_m,
+                "linear": lin,
+                "angular": ang,
+                "pwm_l": pwm_l,
+                "pwm_r": pwm_r,
+            })
+
+        time.sleep(0.066)
+
+
+def on_person_follow(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    enabled = bool(payload.get("enabled", False))
+
+    if enabled and vision is None:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "error", "error": "Vision unavailable"})
+        log("Person follow unavailable: VisionController failed to load")
+        return
+
+    with lock:
+        was_auto = state["rover_auto"]
+        was_timed = state["timed_drive_active"]
+        was_wp = _cancel_waypoint_locked()
+        if was_auto:
+            state["rover_auto"] = False
+            state["rover_auto_token"] += 1
+        if was_timed:
+            state["timed_drive_active"] = False
+            state["timed_drive_token"] += 1
+        state["person_follow"] = enabled
+        state["person_follow_token"] += 1
+        token = state["person_follow_token"]
+        if not enabled:
+            stop_motors()
+
+    if was_auto:
+        _send_ui_safe("rover_auto_state", {"active": False})
+    if was_timed:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "person_follow"})
+
+    if not enabled:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+        log("Rover Person Follow: OFF")
+        return
+
+    if payload.get("feed_host"):
+        vision.set_feed_host(payload.get("feed_host"))
+    vision.set_mode("yolo", "person")
+
+    opts = {
+        "followSpeed": payload.get("followSpeed", min(0.65, config["patrolSpeed"])),
+        "turnSpeed": payload.get("turnSpeed", min(0.65, config["patrolSpeed"])),
+        "stopDistM": payload.get("stopDistM", 0.85),
+        "holdHFrac": payload.get("holdHFrac", 0.62),
+        "invertX": bool(payload.get("invertX", False)),
+    }
+    log("Rover Person Follow: ON (YOLO person + depth stop)")
+    threading.Thread(target=_run_person_follow, args=(token, opts), daemon=True).start()
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
-                 ("face_track", on_face_track),
+                 ("face_track", on_face_track), ("person_follow", on_person_follow),
                  ("waypoint_mission", on_waypoint_mission),
                  ("route_list", on_route_list), ("route_save", on_route_save),
                  ("route_load", on_route_load), ("route_delete", on_route_delete),

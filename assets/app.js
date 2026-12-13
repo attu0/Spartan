@@ -121,18 +121,27 @@
     const simToggle = document.getElementById('simToggle');
     const simLabel = document.getElementById('simLabel');
 
+    function syncArmViewportVisibility() {
+      const ac = document.getElementById('armCanvas');
+      const box = ac ? ac.closest('.viewport-box') : null;
+      if (box) box.hidden = !(isSimMode && !isConnected);
+    }
+
     function setSimMode(enabled) {
       isSimMode = !!enabled;
       simToggle.classList.toggle('active', isSimMode);
       simLabel.textContent = isSimMode ? 'Sim Mode: ON' : 'Sim Mode: OFF';
+      syncArmViewportVisibility();
 
       if (isSimMode) {
         document.getElementById('toastAlert').classList.remove('show');
         logSerial('Sim Mode: ON — Rover, Robotic Arm & Stereo Depth/CNN sim enabled');
       } else if (!isConnected) {
         setRoverAuto(false, true);
+        if (typeof setPersonFollow === 'function') setPersonFollow(false, true);
         stopSimWaypointMission(true);
         setArmAuto(false, true);
+        if (typeof setFaceTrack === 'function') setFaceTrack(false, true);
         setRelay(false, true);
         setBuzzer(false, true);
         stopTimedDriveUI(true);
@@ -175,6 +184,7 @@
       linkPill.classList.toggle('up', up);
       linkTxt.textContent = text;
       connectBtn.textContent = up ? 'Reconnect' : 'Connect UNO Q';
+      syncArmViewportVisibility();
     }
 
     socket.on('connect', () => {
@@ -185,6 +195,7 @@
     socket.on('disconnect', () => {
       setLink(false, 'Link lost');
       setRoverAuto(false, true);
+      setPersonFollow(false, true);
       stopSimWaypointMission(true);
       setArmAuto(false, true);
       setRelay(false, true);
@@ -212,6 +223,7 @@
     socket.on('log', m => logSerial(m));
     socket.on('cnn_result', data => applyCNNResult(data));
     socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
+    socket.on('person_follow_state', data => applyRemotePersonFollow(data));
     socket.on('waypoint_state', data => handleRemoteWaypointState(data));
     socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
     socket.on('face_track_state', data => applyRemoteFaceTrack(data));
@@ -235,6 +247,7 @@
     ROVER_MODE_TABS.forEach(({ tab, box, manual }) => {
       tab.addEventListener('click', () => {
         if (manual && roverAutoActive) setRoverAuto(false);
+        if (manual && personFollowActive) setPersonFollow(false);
         ROVER_MODE_TABS.forEach(item => {
           item.tab.classList.toggle('active', item.tab === tab);
           item.box.classList.toggle('active-control', item.box === box);
@@ -353,6 +366,7 @@
       clearTimeout(roverAutoTimer);
       roverAutoTimer = null;
       if (enabled && !requireActiveHardware()) return;
+      if (enabled && personFollowActive) setPersonFollow(false, true);
       roverAutoActive = !!enabled;
 
       if (roverAutoActive) {
@@ -380,9 +394,98 @@
       setRoverAuto(!roverAutoActive);
     });
 
+    // ---- Rover Person Following (YOLO 'person' + stereo depth safety) ----
+    let personFollowActive = false;
+    const roverFollowBtn = document.getElementById('roverFollowBtn');
+    const personFollowBtn = document.getElementById('personFollowBtn');
+
+    function updatePersonFollowUI(active, statusText = '') {
+      const a = !!active;
+      if (roverFollowBtn) {
+        roverFollowBtn.classList.toggle('active', a);
+        roverFollowBtn.textContent = a ? '⏹ Stop Follow' : '🚶 Follow Person';
+      }
+      if (personFollowBtn) {
+        personFollowBtn.classList.toggle('active', a);
+        personFollowBtn.textContent = a ? '⏹ Following' : '🚶 Follow';
+      }
+      if (!roverAutoActive) {
+        const badge = document.getElementById('roverAutoBadge');
+        const phase = document.getElementById('roverAutoPhase');
+        const dot = document.getElementById('roverDot');
+        const txt = document.getElementById('roverStateTxt');
+        const vec = document.getElementById('roverVecTxt');
+        if (badge) {
+          badge.classList.toggle('active', a);
+          badge.textContent = a ? 'FOLLOW: ON' : 'AUTO: OFF';
+        }
+        if (phase) {
+          phase.textContent = a ? (statusText || 'Following person') : 'Ready for autonomous patrol or person follow';
+        }
+        if (tabAuto) tabAuto.classList.toggle('auto-running', a);
+        dot.classList.toggle('green', a);
+        txt.textContent = a ? `Follow · ${statusText || 'Active'}` : 'Standby';
+        if (!a && vec) vec.textContent = 'Idle';
+      }
+    }
+
+    function applyRemotePersonFollow(data) {
+      if (!data) return;
+      personFollowActive = !!data.active;
+      if (personFollowActive) {
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        const st = data.status === 'following'
+          ? 'Following'
+          : (data.status === 'turning' ? 'Turning'
+            : (data.status === 'holding' ? 'Holding gap' : 'Searching…'));
+        const dir = data.linear > 0.05 ? 'FORWARD' : (data.angular > 0.05 ? 'LEFT' : (data.angular < -0.05 ? 'RIGHT' : 'STOP'));
+        applyRoverMotionVisual(dir, Number(data.linear || 0), Number(data.angular || 0));
+        const depthTxt = (data.min_m != null) ? ` · ${Number(data.min_m).toFixed(2)}m` : '';
+        updatePersonFollowUI(true, `${st}${depthTxt}`);
+      } else {
+        updatePersonFollowUI(false);
+        if (!roverAutoActive && !joyDragging && heldKeys.size === 0) stopDriveLocal();
+      }
+    }
+
+    function setPersonFollow(enabled, silent = false) {
+      const next = !!enabled;
+      if (next && !requireActiveHardware()) return;
+      if (next && roverAutoActive) setRoverAuto(false, true);
+      if (next) stopSimWaypointMission(true);
+      personFollowActive = next;
+
+      if (personFollowActive) {
+        heldKeys.clear();
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        driveCmd = { linear: 0, angular: 0 };
+        yoloTarget = 'person';
+        document.querySelectorAll('[data-yolo-target]').forEach(b => b.classList.toggle('active', b.dataset.yoloTarget === 'person'));
+        if (feedMode !== 'yolo') setFeedMode('yolo');
+        else sendVisionMode('yolo');
+        if (isConnected) {
+          socket.emit('person_follow', { enabled: true, feed_host: location.hostname });
+          updatePersonFollowUI(true, 'Starting…');
+        } else {
+          applyRoverMotionVisual('FORWARD', 0.45, 0);
+          updatePersonFollowUI(true, 'Sim · Following');
+        }
+        if (!silent) logSerial('Rover Person Follow: ON');
+      } else {
+        if (isConnected && !silent) socket.emit('person_follow', { enabled: false });
+        updatePersonFollowUI(false);
+        if (!roverAutoActive) stopDriveLocal();
+        if (!silent) logSerial('Rover Person Follow: OFF');
+      }
+    }
+
+    if (roverFollowBtn) roverFollowBtn.addEventListener('click', () => setPersonFollow(!personFollowActive));
+    if (personFollowBtn) personFollowBtn.addEventListener('click', () => setPersonFollow(!personFollowActive));
+
     function setRoverDrive(dir) {
       if (!requireActiveHardware()) return;
       if (roverAutoActive) setRoverAuto(false);
+      if (personFollowActive) setPersonFollow(false);
       stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       roverState.dir = dir;
@@ -405,6 +508,7 @@
 
     function emergencyStop() {
       setRoverAuto(false, true);
+      setPersonFollow(false, true);
       stopSimWaypointMission(true);
       setArmAuto(false, true);
       setFaceTrack(false, true);
@@ -511,6 +615,7 @@
       if (!joyDragging) return;
       if (!requireActiveHardware()) { joyDragging = false; return; }
       if (roverAutoActive) setRoverAuto(false);
+      if (personFollowActive) setPersonFollow(false);
       stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       const rect = joyBase.getBoundingClientRect();
@@ -1113,6 +1218,7 @@
     function setFeedMode(mode) {
       if (mode === feedMode) mode = 'off';
       if (mode !== 'face' && faceTrackActive) setFaceTrack(false, true);
+      if (mode !== 'yolo' && personFollowActive) setPersonFollow(false, true);
       feedMode = mode;
 
       feedBtn.classList.toggle('active', mode === 'live');
@@ -1200,6 +1306,7 @@
       btn.addEventListener('click', () => {
         yoloTarget = btn.dataset.yoloTarget;
         document.querySelectorAll('[data-yolo-target]').forEach(b => b.classList.toggle('active', b === btn));
+        if (yoloTarget !== 'person' && personFollowActive) setPersonFollow(false, true);
         if (feedMode === 'yolo') {
           camModeTxt.textContent = (isSimMode && !isConnected) ? `Sim YOLO (${yoloTarget})` : `YOLO (${yoloTarget})`;
           sendVisionMode('yolo');
@@ -1486,16 +1593,15 @@
     }
 
     function drawArmCanvas() {
+      if (!(isSimMode && !isConnected)) return;
       const W = armCanvas.width, H = armCanvas.height;
       aCtx.clearRect(0, 0, W, H);
 
-      // Open-loop velocity integration (direction only, holds position when centered)
-      if (isConnected || isSimMode) {
-        const armSpeedScale = Math.max(10, uiConfig.armSpeedSps || 50) / 50.0;
-        armCur.base = (armCur.base + armDir.base * 1.4 * armSpeedScale + 360) % 360;
-        armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.0 * armSpeedScale));
-        armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.2 * armSpeedScale));
-      }
+      // Open-loop velocity integration (simulation mode only)
+      const armSpeedScale = Math.max(10, uiConfig.armSpeedSps || 50) / 50.0;
+      armCur.base = (armCur.base + armDir.base * 1.4 * armSpeedScale + 360) % 360;
+      armCur.shoulder = Math.max(25, Math.min(160, armCur.shoulder + armDir.shoulder * 1.0 * armSpeedScale));
+      armCur.endEffector = Math.max(15, Math.min(165, armCur.endEffector + armDir.endEffector * 1.2 * armSpeedScale));
 
       const light = document.documentElement.getAttribute('data-theme') === 'light';
 
@@ -1783,10 +1889,11 @@
     function animateLoop() {
       updateLiveGPS();
       drawRoverCanvas();
-      drawArmCanvas();
+      if (isSimMode && !isConnected) drawArmCanvas();
       drawLeafCanvas();
       requestAnimationFrame(animateLoop);
     }
+    syncArmViewportVisibility();
     animateLoop();
 // ==================== SYSTEM RESOURCES LOGGER ====================
 (function () {
@@ -2639,6 +2746,7 @@ let stopTimedDriveUI = () => {};
   testPwmRunBtn.addEventListener('click', () => {
     if (!requireActiveHardware()) return;
     if (roverAutoActive) setRoverAuto(false);
+    if (personFollowActive) setPersonFollow(false);
     const lPwm = clampNum(testPwmL.value, -255, 255, 0, true);
     const rPwm = clampNum(testPwmR.value, -255, 255, 0, true);
     const durMs = clampNum(testPwmDurMs.value, 50, 15000, 1500, true);
@@ -3744,6 +3852,7 @@ let stopTimedDriveUI = () => {};
     if (!requireActiveHardware()) return;
     if (!waypoints.length) { hintEl.textContent = 'Add at least 1 waypoint first.'; return; }
     if (roverAutoActive) setRoverAuto(false);
+    if (personFollowActive) setPersonFollow(false);
     stopTimedDriveUI(true);
 
     const settings = readSettings();
