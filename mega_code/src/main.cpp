@@ -109,7 +109,13 @@ void printStatus() {
   Serial.print(motor2.getSpeed());
   Serial.print(F(" (rev="));
   Serial.print(MOTOR2_REVERSE ? F("true") : F("false"));
-  Serial.println(F(")"));
+  Serial.print(F(") | watchdog="));
+#if MOTOR_CMD_TIMEOUT_MS > 0
+  Serial.print(MOTOR_CMD_TIMEOUT_MS);
+  Serial.println(F("ms"));
+#else
+  Serial.println(F("disabled"));
+#endif
 #else
   Serial.println(F("Motors: DISABLED"));
 #endif
@@ -430,7 +436,9 @@ void setup() {
 
 void loop() {
 #if ENABLE_MOTORS
-  motorsUpdate();
+  if (motorsUpdate()) {
+    Serial.println(F("ERR: Motor watchdog timeout - motors stopped"));
+  }
 #endif
 
 #if ENABLE_BUZZER

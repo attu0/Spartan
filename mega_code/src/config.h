@@ -54,7 +54,7 @@ constexpr bool MOTOR2_REVERSE = false;  // false = normal, true = reversed
 // --- Motor Speed & Safety Settings ---
 constexpr uint8_t DEFAULT_MOTOR_PWM = 80;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
 constexpr uint8_t MAX_MOTOR_PWM = 255;      // Upper PWM limit (0-255)
-#define MOTOR_CMD_TIMEOUT_MS 0UL            // Auto-stop timeout in ms (0 = disabled)
+#define MOTOR_CMD_TIMEOUT_MS 1000UL         // Auto-stop timeout in ms (0 = disabled; MegaLink keepalive is 200 ms)
 
 // ============================================================================
 // 4. BUZZER CONFIGURATION

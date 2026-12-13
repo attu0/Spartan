@@ -33,7 +33,12 @@ void runDriveStep(const __FlashStringHelper* label,
 
   motorsSetSpeed(leftSpeed, rightSpeed);
   const uint32_t startMs = millis();
+  uint32_t lastRefreshMs = startMs;
   while (millis() - startMs < runMs) {
+    if (millis() - lastRefreshMs >= 200UL) {
+      motorsSetSpeed(leftSpeed, rightSpeed);
+      lastRefreshMs = millis();
+    }
     motorsUpdate();
   }
   motorsStop();
@@ -63,6 +68,24 @@ void runMotorTestSuite() {
   motorsStop();
   check(motor1.getSpeed() == 0 && motor2.getSpeed() == 0,
         F("motorsStop resets both speeds to 0"));
+
+#if MOTOR_CMD_TIMEOUT_MS > 0
+  motor1.setEnabled(false);
+  motor2.setEnabled(false);
+  motorsSetSpeed(100, -100);
+  const uint32_t wdStartMs = millis();
+  bool wdTripped = false;
+  while (millis() - wdStartMs < (MOTOR_CMD_TIMEOUT_MS + 50UL)) {
+    if (motorsUpdate()) {
+      wdTripped = true;
+      break;
+    }
+  }
+  check(wdTripped && motor1.getSpeed() == 0 && motor2.getSpeed() == 0,
+        F("Watchdog stops motors after MOTOR_CMD_TIMEOUT_MS"));
+  motor1.setEnabled(true);
+  motor2.setEnabled(true);
+#endif
 
   Serial.println(F("Starting hardware motion sequence in 2 s (keep wheels off ground)..."));
   delay(2000);

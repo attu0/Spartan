@@ -103,7 +103,7 @@ constexpr bool MOTOR2_REVERSE = false;  // Set true to flip Right motor directio
 ### 3. Motor Speed & Auto-Stop Safety Timeout
 - `DEFAULT_MOTOR_PWM = 100`: Default speed (`0`–`255`) used by `fwd`, `rev`, `left`, `right`.
 - `MAX_MOTOR_PWM = 255`: Maximum allowed PWM (`0`–`255`).
-- `MOTOR_CMD_TIMEOUT_MS = 0UL`: Set to e.g. `2000UL` to automatically stop both motors if no new motor command is received for 2 seconds (`0UL` keeps them running until `s`/`o 0 0`).
+- `MOTOR_CMD_TIMEOUT_MS = 1000UL`: Automatically stops both motors if no new motor command is received for 1 second (`0UL` disables the watchdog and keeps them running until `s`/`o 0 0`).
 
 ### 4. Buzzer & Startup Melody
 - `BUZZER_IS_PASSIVE = true`: Required for playing musical notes (`tone()`). Set to `false` if using a simple 2-pin active buzzer (HIGH/LOW only).

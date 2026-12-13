@@ -103,13 +103,15 @@ void motorsStop() {
   lastMotorCommandMs = millis();
 }
 
-void motorsUpdate() {
+bool motorsUpdate() {
 #if MOTOR_CMD_TIMEOUT_MS > 0
   if ((motor1.getSpeed() != 0 || motor2.getSpeed() != 0) &&
       (millis() - lastMotorCommandMs >= MOTOR_CMD_TIMEOUT_MS)) {
     motorsStop();
+    return true;
   }
 #endif
+  return false;
 }
 
 #endif  // ENABLE_MOTORS
