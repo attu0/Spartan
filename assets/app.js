@@ -880,6 +880,7 @@
     let feedRetry = null;
     let depthStatsTimer = null;
     let detectStatsTimer = null;
+    let detectViaApi = false;
     let depthStats = { center_m: null, min_m: null, mean_m: null };
 
     function showFeedStatus(txt) { feedStatus.textContent = txt; feedStatus.hidden = !txt; }
@@ -919,6 +920,17 @@
       if (depthStatsTimer) { clearInterval(depthStatsTimer); depthStatsTimer = null; }
     }
 
+    function applyDetectStats(d) {
+      if (!d) return;
+      if (d.error) {
+        showFeedStatus(d.error);
+      } else {
+        const lbl = (d.labels && d.labels.length) ? d.labels.slice(0, 2).join(', ') : 'none';
+        document.getElementById('depthCenterTxt').textContent = `DET (${d.count || 0}): ${lbl}`;
+        document.getElementById('depthMinTxt').textContent = `${Math.round(d.ms || 0)} ms`;
+      }
+    }
+
     async function pollDetectStats() {
       if (feedMode !== 'face' && feedMode !== 'yolo') return;
       if (isSimMode && !isConnected) {
@@ -927,16 +939,26 @@
         document.getElementById('depthMinTxt').textContent = `SIM ~18 ms`;
         return;
       }
+      if (!detectViaApi) {
+        try {
+          const r = await fetch(`${DETECT_BASE}/detect_stats.json`, { cache: 'no-store' });
+          if (r.ok) {
+            applyDetectStats(await r.json());
+            return;
+          }
+        } catch (e) {
+          detectViaApi = true;
+        }
+      }
       try {
-        const r = await fetch(`${DETECT_BASE}/detect_stats.json`, { cache: 'no-store' });
+        const r = await fetch(`/vision_state?t=${Date.now()}`, { cache: 'no-store' });
         if (r.ok) {
           const d = await r.json();
-          if (d.error) {
-            showFeedStatus(d.error);
-          } else {
-            const lbl = (d.labels && d.labels.length) ? d.labels.slice(0, 2).join(', ') : 'none';
-            document.getElementById('depthCenterTxt').textContent = `DET (${d.count || 0}): ${lbl}`;
-            document.getElementById('depthMinTxt').textContent = `${Math.round(d.ms || 0)} ms`;
+          applyDetectStats(d.stats);
+          if (d.jpg && (feedMode === 'face' || feedMode === 'yolo')) {
+            clearTimeout(feedRetry);
+            feedImg.src = d.jpg;
+            showFeedStatus('');
           }
         }
       } catch (e) { /* detect server offline */ }
@@ -945,23 +967,32 @@
     function startDetectPolling() {
       if (detectStatsTimer) return;
       pollDetectStats();
-      detectStatsTimer = setInterval(pollDetectStats, 350);
+      detectStatsTimer = setInterval(pollDetectStats, 250);
     }
 
     function stopDetectPolling() {
+      detectViaApi = false;
       if (detectStatsTimer) { clearInterval(detectStatsTimer); detectStatsTimer = null; }
     }
 
     function sendVisionMode(mode) {
       const vMode = (mode === 'face' || mode === 'yolo') ? mode : 'off';
-      if (isConnected) socket.emit('vision_mode', { mode: vMode, target: yoloTarget });
+      if (isConnected) {
+        socket.emit('vision_mode', {
+          mode: vMode,
+          target: yoloTarget,
+          feed_host: location.hostname,
+        });
+      }
     }
 
     function startStream(mode) {
       clearTimeout(feedRetry);
       if (mode === 'face' || mode === 'yolo') {
         showFeedStatus(mode === 'face' ? 'Starting MediaPipe Face…' : `Starting YOLO (${yoloTarget})…`);
-        feedImg.src = `${DETECT_BASE}/detect.mjpg?t=${Date.now()}`;
+        if (!detectViaApi) {
+          feedImg.src = `${DETECT_BASE}/detect.mjpg?t=${Date.now()}`;
+        }
         return;
       }
       const ep = mode === 'depth' ? 'depth.mjpg' : 'stream.mjpg';

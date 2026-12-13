@@ -13,6 +13,9 @@ import gc
 import io
 import json
 import os
+import re
+import socket
+import struct
 import sys
 import threading
 import time
@@ -105,6 +108,8 @@ class _LocalOnnxYolo:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, threads)
         opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = True
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self._sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
         inp = self._sess.get_inputs()[0]
@@ -215,7 +220,8 @@ class _LocalMediaPipeFace:
 
     def detect(self, frame_rgb: np.ndarray) -> list[dict[str, Any]]:
         fh, fw = frame_rgb.shape[:2]
-        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=frame_rgb)
+        rgb = np.ascontiguousarray(frame_rgb, dtype=np.uint8)
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         res = self._det.detect(mp_img)
         dets = []
         for d in getattr(res, "detections", []):
@@ -326,26 +332,58 @@ class _LocalTFLiteBlazeFace:
 
 
 # ---------------- Frame Readers (MJPEG stream or OpenCV USB camera) ----------------
+def _default_gateway_ip() -> str | None:
+    """Return the Linux default-route gateway IPv4 (reaches the host from bridged Docker)."""
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            for line in f.readlines()[1:]:
+                fields = line.strip().split()
+                if len(fields) >= 3 and fields[1] == "00000000":
+                    gw_int = int(fields[2], 16)
+                    if gw_int != 0:
+                        return socket.inet_ntoa(struct.pack("<I", gw_int))
+    except Exception:
+        pass
+    return None
+
+
+def _sanitize_host(host: str | None) -> str | None:
+    if not host or not isinstance(host, str):
+        return None
+    h = host.strip()
+    if re.fullmatch(r"[A-Za-z0-9.-]{1,128}", h) and not h.startswith("."):
+        return h
+    return None
+
+
 class _MjpegReader:
-    def __init__(self, url: str) -> None:
-        self._resp = urllib.request.urlopen(url, timeout=2.0)
+    def __init__(self, url: str, timeout: float = 1.5) -> None:
+        self._resp = urllib.request.urlopen(url, timeout=timeout)
         self._buf = bytearray()
 
     def read_rgb(self) -> np.ndarray | None:
         while True:
-            chunk = self._resp.read(4096)
+            chunk = self._resp.read(16384)
             if not chunk:
                 return None
             self._buf.extend(chunk)
-            start = self._buf.find(b"\xff\xd8")
-            end = self._buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
-            if start != -1 and end != -1:
-                jpg = bytes(self._buf[start:end + 2])
+            latest_jpg = None
+            while True:
+                start = self._buf.find(b"\xff\xd8")
+                end = self._buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
+                if start == -1 or end == -1:
+                    break
+                latest_jpg = bytes(self._buf[start:end + 2])
                 del self._buf[:end + 2]
-                # Keep buffer trimmed to latest frame
-                if len(self._buf) > 131072:
-                    self._buf.clear()
-                return np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB"))
+            if len(self._buf) > 262144:
+                self._buf.clear()
+            if latest_jpg is not None:
+                if cv2 is not None:
+                    arr = np.frombuffer(latest_jpg, dtype=np.uint8)
+                    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if bgr is not None:
+                        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                return np.asarray(Image.open(io.BytesIO(latest_jpg)).convert("RGB"))
 
     def close(self) -> None:
         try:
@@ -356,13 +394,18 @@ class _MjpegReader:
 
 class _CvCameraReader:
     def __init__(self, index: int) -> None:
-        self._cap = cv2.VideoCapture(index)
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        backend = getattr(cv2, "CAP_V4L2", None)
+        if backend is not None:
+            self._cap = cv2.VideoCapture(index, backend)
+        else:
+            self._cap = cv2.VideoCapture(index)
+        if self._cap.isOpened():
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self._cap.isOpened():
             self._cap.release()
-            raise RuntimeError(f"Cannot open camera {index}")
+            raise RuntimeError(f"Cannot open camera {index} (device busy or missing)")
 
     def read_rgb(self) -> np.ndarray | None:
         ok, frame = self._cap.read()
@@ -384,11 +427,15 @@ class VisionController:
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
+        self._stop = threading.Event()
         self._mode = "off"          # "off" | "face" | "yolo"
         self._target_name = "all"   # "all" | "potted plant" | "bottle"
         self._classes: list[int] | None = None
+        self._feed_host: str | None = None
+        self._last_open_err: str | None = None
         self._detector: Any = None
         self._loaded_mode: str = "off"
+        self._srv: ThreadingHTTPServer | None = None
 
         self._frame_lock = threading.Lock()
         self._latest_jpg: bytes | None = None
@@ -402,6 +449,28 @@ class VisionController:
             "ts": 0.0,
         }
         self._started = False
+
+    def set_feed_host(self, host: str | None) -> None:
+        clean = _sanitize_host(host)
+        if clean and clean not in ("127.0.0.1", "localhost"):
+            with self._lock:
+                self._feed_host = clean
+
+    def get_latest_snapshot(self) -> tuple[dict[str, Any], bytes | None]:
+        with self._frame_lock:
+            return dict(self._stats), self._latest_jpg
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        srv = self._srv
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            self._srv = None
 
     def start_server(self) -> None:
         if self._started:
@@ -431,7 +500,7 @@ class VisionController:
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     try:
-                        while True:
+                        while not ctrl._stop.is_set():
                             with ctrl._frame_lock:
                                 jpg = ctrl._latest_jpg
                             if jpg:
@@ -456,6 +525,7 @@ class VisionController:
             self.log(f"Vision HTTP server skipped (port {self.detect_port} busy): {e}")
             return
 
+        self._srv = srv
         self._started = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         threading.Thread(target=self._worker_loop, daemon=True).start()
@@ -494,9 +564,14 @@ class VisionController:
             model_path = _find_model("blaze_face_short_range.tflite")
             try:
                 import mediapipe  # noqa: F401
-                det: Any = _LocalMediaPipeFace(model_path=model_path, conf=0.50)
-                backend = "MediaPipe"
-            except Exception:
+                try:
+                    det: Any = _LocalMediaPipeFace(model_path=model_path, conf=0.50)
+                    backend = "MediaPipe"
+                except Exception as mp_err:
+                    self.log(f"Vision: MediaPipe Face init failed ({mp_err}), using LiteRT BlazeFace")
+                    det = _LocalTFLiteBlazeFace(model_path=model_path, conf=0.55, threads=threads)
+                    backend = "LiteRT BlazeFace"
+            except ImportError:
                 det = _LocalTFLiteBlazeFace(model_path=model_path, conf=0.55, threads=threads)
                 backend = "LiteRT BlazeFace"
             self._detector = det
@@ -513,18 +588,44 @@ class VisionController:
             return det
         return None
 
+    def _candidate_stream_urls(self) -> list[str]:
+        urls: list[str] = []
+        env_url = os.environ.get("SPARTAN_STREAM_URL")
+        if env_url:
+            urls.append(env_url)
+        with self._lock:
+            feed_host = self._feed_host
+        hosts: list[str] = ["127.0.0.1"]
+        gw = _default_gateway_ip()
+        if gw:
+            hosts.append(gw)
+        hosts.append("host.docker.internal")
+        if feed_host:
+            hosts.append(feed_host)
+        hosts.extend(["172.17.0.1", "172.18.0.1"])
+        for h in hosts:
+            u = f"http://{h}:{self.feed_port}/stream.mjpg"
+            if u not in urls:
+                urls.append(u)
+        return urls
+
     def _open_frame_source(self):
-        stream_url = os.environ.get("SPARTAN_STREAM_URL", f"http://127.0.0.1:{self.feed_port}/stream.mjpg")
-        try:
-            return _MjpegReader(stream_url), stream_url
-        except Exception:
-            pass
+        stream_errs: list[str] = []
+        for url in self._candidate_stream_urls():
+            try:
+                return _MjpegReader(url), url, None
+            except Exception as e:
+                stream_errs.append(f"{url}: {e}")
+        cam_err = None
         if cv2 is not None:
             try:
-                return _CvCameraReader(self.camera_index), f"camera:{self.camera_index}"
-            except Exception:
-                pass
-        return None, "none"
+                return _CvCameraReader(self.camera_index), f"camera:{self.camera_index}", None
+            except Exception as e:
+                cam_err = str(e)
+        summary = cam_err or (stream_errs[0] if stream_errs else "No camera/stream available")
+        if stream_errs and cam_err:
+            summary = f"MJPEG :{self.feed_port} unreachable & {cam_err}"
+        return None, "none", summary
 
     def _draw_overlay(self, frame_rgb: np.ndarray, dets: list[dict[str, Any]], mode: str, target: str, ms: float) -> np.ndarray:
         fh, fw = frame_rgb.shape[:2]
@@ -560,7 +661,7 @@ class VisionController:
 
     def _worker_loop(self) -> None:
         reader = None
-        while True:
+        while not self._stop.is_set():
             with self._lock:
                 mode = self._mode
                 target = self._target_name
@@ -570,8 +671,10 @@ class VisionController:
                 if reader is not None:
                     reader.close()
                     reader = None
+                self._last_open_err = None
                 self._unload_detector()
                 with self._frame_lock:
+                    self._latest_jpg = None
                     self._stats = {"mode": "off", "target": target, "count": 0, "labels": [], "ms": 0.0, "error": None, "ts": time.time()}
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()
@@ -590,12 +693,18 @@ class VisionController:
                     continue
 
             if reader is None:
-                reader, src_name = self._open_frame_source()
+                reader, src_name, open_err = self._open_frame_source()
                 if reader is None:
+                    err_msg = open_err or "No camera/stream available"
+                    if err_msg != self._last_open_err:
+                        self._last_open_err = err_msg
+                        self.log(f"Vision source unavailable: {err_msg}")
                     with self._frame_lock:
-                        self._stats = {"mode": mode, "target": target, "count": 0, "labels": [], "ms": 0.0, "error": "No camera/stream available", "ts": time.time()}
-                    time.sleep(0.5)
+                        self._stats = {"mode": mode, "target": target, "count": 0, "labels": [], "ms": 0.0, "error": err_msg, "ts": time.time()}
+                    self._wake.wait(timeout=2.0)
+                    self._wake.clear()
                     continue
+                self._last_open_err = None
                 self.log(f"Vision reading frames from {src_name}")
 
             try:
@@ -605,7 +714,8 @@ class VisionController:
             if frame_rgb is None:
                 reader.close()
                 reader = None
-                time.sleep(0.1)
+                self._wake.wait(timeout=0.2)
+                self._wake.clear()
                 continue
 
             t0 = time.perf_counter()
@@ -634,3 +744,7 @@ class VisionController:
                         "ts": time.time(),
                     }
             time.sleep(0.06)
+
+        if reader is not None:
+            reader.close()
+        self._unload_detector()

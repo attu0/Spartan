@@ -1,3 +1,4 @@
+import atexit
 import threading
 import time
 import base64
@@ -57,8 +58,19 @@ try:
 except Exception:
     Bridge = None
 
+def _init_tsstore():
+    host = os.environ.get("INFLUXDB_HOST", "dbstorage-influx")
+    port = int(os.environ.get("INFLUXDB_PORT", "8086"))
+    try:
+        socket.getaddrinfo(host, port)
+        return TimeSeriesStore()
+    except Exception:
+        print(f"TimeSeriesStore skipped ({host}:{port} not configured)", flush=True)
+        return None
+
+
 web_ui = WebUI()
-db = TimeSeriesStore()
+db = _init_tsstore()
 route_store = RouteStore(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes.json"))
 
 # --- CONTROL PANEL DEFAULTS (auto-updated by Save to Code) ---
@@ -803,6 +815,7 @@ def _start_vision_safe():
         return
     try:
         vision.start_server()
+        atexit.register(vision.stop)
     except Exception as e:
         print(f"Vision server startup error: {e}", flush=True)
 
@@ -814,10 +827,27 @@ def on_vision_mode(sid, data):
     if vision is None:
         log("Vision unavailable (import failed, see Python log)")
         return
-    mode = str(data.get("mode", "off"))
-    target = str(data.get("target", "all"))
+    payload = data if isinstance(data, dict) else {}
+    if payload.get("feed_host"):
+        vision.set_feed_host(payload.get("feed_host"))
+    mode = str(payload.get("mode", "off"))
+    target = str(payload.get("target", "all"))
     res = vision.set_mode(mode, target)
     log(f"Vision mode -> {res['mode']}" + (f" ({res['target']})" if res["mode"] == "yolo" else ""))
+
+
+def on_get_vision_state():
+    if vision is None:
+        return {"stats": {"mode": "off", "error": "Vision unavailable"}, "jpg": None}
+    stats, jpg_bytes = vision.get_latest_snapshot()
+    jpg_uri = ("data:image/jpeg;base64," + base64.b64encode(jpg_bytes).decode()) if jpg_bytes else None
+    return {"stats": stats, "jpg": jpg_uri}
+
+
+try:
+    web_ui.expose_api("GET", "/vision_state", on_get_vision_state)
+except Exception as e:
+    print(f"expose_api(/vision_state) skipped: {e}", flush=True)
 
 
 def on_relay(sid, data):
@@ -1528,6 +1558,8 @@ threading.Thread(target=imu_loop, daemon=True).start()
 # Samples CPU / memory every ~5 s, stores them in the time-series DB, pushes live
 # values to the browser and serves history for the 1 h / 1 D charts.
 def on_get_samples(resource: str, start: str, aggr_window: str):
+    if db is None:
+        return []
     try:
         samples = db.read_samples(measure=resource, start_from=start,
                                   aggr_window=aggr_window, aggr_func="mean", limit=100)
@@ -1604,11 +1636,12 @@ def resources_loop():
             ts = int(datetime.datetime.now().timestamp() * 1000)
             cpu = psutil.cpu_percent(interval=1)
             vm = psutil.virtual_memory()
-            try:
-                db.write_sample("cpu", cpu, ts)
-                db.write_sample("mem", vm.percent, ts)
-            except Exception:
-                pass
+            if db is not None:
+                try:
+                    db.write_sample("cpu", cpu, ts)
+                    db.write_sample("mem", vm.percent, ts)
+                except Exception:
+                    pass
             web_ui.send_message("cpu_usage", {"value": cpu, "ts": ts})
             web_ui.send_message("memory_usage", {
                 "value": vm.percent, "ts": ts,
