@@ -1321,7 +1321,7 @@
       color: #E2E8F0; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.6);
     }
     #liveFeedBtn.active, #depthFeedBtn.active, #faceDetBtn.active, #yoloDetBtn.active { border-color: var(--arduino-teal); color: var(--arduino-teal-bright); background: var(--arduino-teal-dim); }
-    #faceTrackBtn.active, #personFollowBtn.active { border-color: var(--status-green); color: var(--status-green); background: rgba(16, 185, 129, 0.14); }
+    #faceTrackBtn.active, #personFollowBtn.active, #plantSprayBtn.active { border-color: var(--status-green); color: var(--status-green); background: rgba(16, 185, 129, 0.14); }
     .vp-depth-overlay { top: auto; bottom: 7px; }
     .cnn-grid { grid-template-columns: 96px 1fr; gap: 12px; align-items: center; }
     .report-actions-col {

@@ -141,6 +141,7 @@
         resetArmSimPose();
         setRoverAuto(false, true);
         if (typeof setPersonFollow === 'function') setPersonFollow(false, true);
+        if (typeof setPlantSpray === 'function') setPlantSpray(false, true);
         stopSimWaypointMission(true);
         setArmAuto(false, true);
         if (typeof setFaceTrack === 'function') setFaceTrack(false, true);
@@ -198,6 +199,7 @@
       setLink(false, 'Link lost');
       setRoverAuto(false, true);
       setPersonFollow(false, true);
+      setPlantSpray(false, true);
       stopSimWaypointMission(true);
       setArmAuto(false, true);
       setRelay(false, true);
@@ -226,6 +228,7 @@
     socket.on('cnn_result', data => applyCNNResult(data));
     socket.on('rover_auto_state', data => applyRemoteRoverAuto(data));
     socket.on('person_follow_state', data => applyRemotePersonFollow(data));
+    socket.on('plant_spray_state', data => applyRemotePlantSpray(data));
     socket.on('waypoint_state', data => handleRemoteWaypointState(data));
     socket.on('arm_auto_state', data => applyRemoteArmAuto(data));
     socket.on('face_track_state', data => applyRemoteFaceTrack(data));
@@ -250,6 +253,7 @@
       tab.addEventListener('click', () => {
         if (manual && roverAutoActive) setRoverAuto(false);
         if (manual && personFollowActive) setPersonFollow(false);
+        if (manual && plantSprayActive) setPlantSpray(false);
         ROVER_MODE_TABS.forEach(item => {
           item.tab.classList.toggle('active', item.tab === tab);
           item.box.classList.toggle('active-control', item.box === box);
@@ -369,6 +373,7 @@
       roverAutoTimer = null;
       if (enabled && !requireActiveHardware()) return;
       if (enabled && personFollowActive) setPersonFollow(false, true);
+      if (enabled && plantSprayActive) setPlantSpray(false, true);
       roverAutoActive = !!enabled;
 
       if (roverAutoActive) {
@@ -454,6 +459,7 @@
       const next = !!enabled;
       if (next && !requireActiveHardware()) return;
       if (next && roverAutoActive) setRoverAuto(false, true);
+      if (next && plantSprayActive) setPlantSpray(false, true);
       if (next) stopSimWaypointMission(true);
       personFollowActive = next;
 
@@ -484,10 +490,108 @@
     if (roverFollowBtn) roverFollowBtn.addEventListener('click', () => setPersonFollow(!personFollowActive));
     if (personFollowBtn) personFollowBtn.addEventListener('click', () => setPersonFollow(!personFollowActive));
 
+    // ---- Autonomous Plant Scan & 3s Spray (YOLO potted plant -> Leaf CNN -> Relay 3s or Skip) ----
+    let plantSprayActive = false;
+    const roverPlantSprayBtn = document.getElementById('roverPlantSprayBtn');
+    const plantSprayBtn = document.getElementById('plantSprayBtn');
+
+    function updatePlantSprayUI(active, statusText = '') {
+      const a = !!active;
+      if (roverPlantSprayBtn) {
+        roverPlantSprayBtn.classList.toggle('active', a);
+        roverPlantSprayBtn.textContent = a ? '⏹ Stop Spray Patrol' : '🌿 Plant Spray';
+      }
+      if (plantSprayBtn) {
+        plantSprayBtn.classList.toggle('active', a);
+        plantSprayBtn.textContent = a ? '⏹ Spraying Patrol' : '🌿 Spray';
+      }
+      if (!roverAutoActive && !personFollowActive) {
+        const badge = document.getElementById('roverAutoBadge');
+        const phase = document.getElementById('roverAutoPhase');
+        const dot = document.getElementById('roverDot');
+        const txt = document.getElementById('roverStateTxt');
+        const vec = document.getElementById('roverVecTxt');
+        if (badge) {
+          badge.classList.toggle('active', a);
+          badge.textContent = a ? 'SPRAY: ON' : 'AUTO: OFF';
+        }
+        if (phase) {
+          phase.textContent = a ? (statusText || 'Scanning plants') : 'Ready for autonomous patrol, follow, or plant spray';
+        }
+        if (tabAuto) tabAuto.classList.toggle('auto-running', a);
+        dot.classList.toggle('green', a);
+        txt.textContent = a ? `Spray · ${statusText || 'Active'}` : 'Standby';
+        if (!a && vec) vec.textContent = 'Idle';
+      }
+    }
+
+    function applyRemotePlantSpray(data) {
+      if (!data) return;
+      plantSprayActive = !!data.active;
+      if (plantSprayActive) {
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        const labels = {
+          searching: 'Searching for plant…',
+          approaching: 'Approaching plant…',
+          inspecting: 'Clicking picture & CNN…',
+          spraying: `Spraying 3s (${data.diagnosis || 'Diseased'})`,
+          skipping: `Healthy (${data.diagnosis || 'OK'}) — skipping`,
+          advancing: 'Moving to next plant…',
+          blocked: 'Obstacle ahead — paused',
+        };
+        const st = labels[data.status] || 'Scanning plants';
+        const counts = data.scanned ? ` [${data.diseased || 0}D/${data.healthy || 0}H]` : '';
+        const lin = Number(data.linear || 0), ang = Number(data.angular || 0);
+        const dir = lin > 0.05 ? 'FORWARD' : (ang > 0.05 ? 'LEFT' : (ang < -0.05 ? 'RIGHT' : 'STOP'));
+        applyRoverMotionVisual(dir, lin, ang);
+        updatePlantSprayUI(true, `${st}${counts}`);
+      } else {
+        updatePlantSprayUI(false);
+        if (!roverAutoActive && !personFollowActive && !joyDragging && heldKeys.size === 0) stopDriveLocal();
+      }
+    }
+
+    function setPlantSpray(enabled, silent = false) {
+      const next = !!enabled;
+      if (next && !requireActiveHardware()) return;
+      if (next && roverAutoActive) setRoverAuto(false, true);
+      if (next && personFollowActive) setPersonFollow(false, true);
+      if (next) stopSimWaypointMission(true);
+      plantSprayActive = next;
+
+      if (plantSprayActive) {
+        heldKeys.clear();
+        if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+        driveCmd = { linear: 0, angular: 0 };
+        yoloTarget = 'potted plant';
+        document.querySelectorAll('[data-yolo-target]').forEach(b => b.classList.toggle('active', b.dataset.yoloTarget === 'potted plant'));
+        lastScanSource = 'plant_spray_patrol';
+        if (feedMode !== 'yolo') setFeedMode('yolo');
+        else sendVisionMode('yolo');
+        if (isConnected) {
+          socket.emit('plant_spray', { enabled: true, sprayMs: 3000, feed_host: location.hostname });
+          updatePlantSprayUI(true, 'Starting…');
+        } else {
+          applyRoverMotionVisual('FORWARD', 0.40, 0);
+          updatePlantSprayUI(true, 'Sim · Scanning plants');
+        }
+        if (!silent) logSerial('Plant Spray Patrol: ON');
+      } else {
+        if (isConnected && !silent) socket.emit('plant_spray', { enabled: false });
+        updatePlantSprayUI(false);
+        if (!roverAutoActive && !personFollowActive) stopDriveLocal();
+        if (!silent) logSerial('Plant Spray Patrol: OFF');
+      }
+    }
+
+    if (roverPlantSprayBtn) roverPlantSprayBtn.addEventListener('click', () => setPlantSpray(!plantSprayActive));
+    if (plantSprayBtn) plantSprayBtn.addEventListener('click', () => setPlantSpray(!plantSprayActive));
+
     function setRoverDrive(dir) {
       if (!requireActiveHardware()) return;
       if (roverAutoActive) setRoverAuto(false);
       if (personFollowActive) setPersonFollow(false);
+      if (plantSprayActive) setPlantSpray(false);
       stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       roverState.dir = dir;
@@ -511,6 +615,7 @@
     function emergencyStop() {
       setRoverAuto(false, true);
       setPersonFollow(false, true);
+      setPlantSpray(false, true);
       stopSimWaypointMission(true);
       setArmAuto(false, true);
       setFaceTrack(false, true);
@@ -618,6 +723,7 @@
       if (!requireActiveHardware()) { joyDragging = false; return; }
       if (roverAutoActive) setRoverAuto(false);
       if (personFollowActive) setPersonFollow(false);
+      if (plantSprayActive) setPlantSpray(false);
       stopSimWaypointMission(true);
       stopTimedDriveUI(true);
       const rect = joyBase.getBoundingClientRect();
@@ -1223,6 +1329,7 @@
       if (mode === feedMode) mode = 'off';
       if (mode !== 'face' && faceTrackActive) setFaceTrack(false, true);
       if (mode !== 'yolo' && personFollowActive) setPersonFollow(false, true);
+      if (mode !== 'yolo' && plantSprayActive) setPlantSpray(false, true);
       feedMode = mode;
 
       feedBtn.classList.toggle('active', mode === 'live');
@@ -1311,6 +1418,7 @@
         yoloTarget = btn.dataset.yoloTarget;
         document.querySelectorAll('[data-yolo-target]').forEach(b => b.classList.toggle('active', b === btn));
         if (yoloTarget !== 'person' && personFollowActive) setPersonFollow(false, true);
+        if (yoloTarget !== 'potted plant' && plantSprayActive) setPlantSpray(false, true);
         if (feedMode === 'yolo') {
           camModeTxt.textContent = (isSimMode && !isConnected) ? `Sim YOLO (${yoloTarget})` : `YOLO (${yoloTarget})`;
           sendVisionMode('yolo');
@@ -2751,6 +2859,7 @@ let stopTimedDriveUI = () => {};
     if (!requireActiveHardware()) return;
     if (roverAutoActive) setRoverAuto(false);
     if (personFollowActive) setPersonFollow(false);
+    if (plantSprayActive) setPlantSpray(false);
     const lPwm = clampNum(testPwmL.value, -255, 255, 0, true);
     const rPwm = clampNum(testPwmR.value, -255, 255, 0, true);
     const durMs = clampNum(testPwmDurMs.value, 50, 15000, 1500, true);
@@ -3857,6 +3966,7 @@ let stopTimedDriveUI = () => {};
     if (!waypoints.length) { hintEl.textContent = 'Add at least 1 waypoint first.'; return; }
     if (roverAutoActive) setRoverAuto(false);
     if (personFollowActive) setPersonFollow(false);
+    if (plantSprayActive) setPlantSpray(false);
     stopTimedDriveUI(true);
 
     const settings = readSettings();

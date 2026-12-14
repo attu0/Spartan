@@ -61,21 +61,21 @@ mega_code/
 
 | Component | Signal Name in Code | Mega Pin | Where It Connects |
 | :--- | :--- | :---: | :--- |
-| **Motor 1 (Left)** | `MOTOR1_RPWM_PIN` | `2` | Left BTS7960/IBT-2 `RPWM` |
-| | `MOTOR1_LPWM_PIN` | `3` | Left BTS7960/IBT-2 `LPWM` |
-| | `MOTOR1_R_EN_PIN` | `4` | Left BTS7960/IBT-2 `R_EN` |
-| | `MOTOR1_L_EN_PIN` | `5` | Left BTS7960/IBT-2 `L_EN` |
-| **Motor 2 (Right)** | `MOTOR2_RPWM_PIN` | `6` | Right BTS7960/IBT-2 `RPWM` |
-| | `MOTOR2_LPWM_PIN` | `7` | Right BTS7960/IBT-2 `LPWM` |
-| | `MOTOR2_R_EN_PIN` | `8` | Right BTS7960/IBT-2 `R_EN` |
-| | `MOTOR2_L_EN_PIN` | `9` | Right BTS7960/IBT-2 `L_EN` |
+| **Motor 1 (Left)** | `MOTOR1_RPWM_PIN` | `6` | Left BTS7960/IBT-2 `RPWM` |
+| | `MOTOR1_LPWM_PIN` | `7` | Left BTS7960/IBT-2 `LPWM` |
+| | `MOTOR1_R_EN_PIN` | `8` | Left BTS7960/IBT-2 `R_EN` |
+| | `MOTOR1_L_EN_PIN` | `9` | Left BTS7960/IBT-2 `L_EN` |
+| **Motor 2 (Right)** | `MOTOR2_RPWM_PIN` | `2` | Right BTS7960/IBT-2 `RPWM` |
+| | `MOTOR2_LPWM_PIN` | `3` | Right BTS7960/IBT-2 `LPWM` |
+| | `MOTOR2_R_EN_PIN` | `4` | Right BTS7960/IBT-2 `R_EN` |
+| | `MOTOR2_L_EN_PIN` | `5` | Right BTS7960/IBT-2 `L_EN` |
 | **Buzzer** | `BUZZER_PIN` | `10` | Passive buzzer `+` (`-` to `GND`) |
 | **Relay** | `RELAY_PIN` | `11` | Relay `IN` / `SIG` (`VCC` to `5V`, `GND` to `GND`) |
 | **Encoder 1 (Left)** | `ENCODER1_A_PIN` | `20` | Left encoder signal `A` (hardware interrupt) |
 | **Encoder 2 (Right)** | `ENCODER2_A_PIN` | `21` | Right encoder signal `A` (hardware interrupt) |
 
 > [!WARNING]
-> Pin `8` is already used by `MOTOR2_R_EN_PIN`. Do **not** wire the buzzer or relay to pin `8` unless you change `MOTOR2_R_EN_PIN` to another free pin in `src/config.h`.
+> Pin `8` is already used by `MOTOR1_R_EN_PIN`. Do **not** wire the buzzer or relay to pin `8` unless you change `MOTOR1_R_EN_PIN` to another free pin in `src/config.h`.
 
 ---
 
@@ -97,11 +97,11 @@ Set `1` to include a component or `0` to disable it completely:
 If you command forward (`o 100 100` or `fwd`) and one wheel spins backward, change `false` to `true` for that motor:
 ```cpp
 constexpr bool MOTOR1_REVERSE = false;  // Set true to flip Left motor direction
-constexpr bool MOTOR2_REVERSE = false;  // Set true to flip Right motor direction
+constexpr bool MOTOR2_REVERSE = true;   // Set true to flip Right motor direction
 ```
 
 ### 3. Motor Speed & Auto-Stop Safety Timeout
-- `DEFAULT_MOTOR_PWM = 100`: Default speed (`0`–`255`) used by `fwd`, `rev`, `left`, `right`.
+- `DEFAULT_MOTOR_PWM = 80`: Default speed (`0`–`255`) used by `fwd`, `rev`, `left`, `right`.
 - `MAX_MOTOR_PWM = 255`: Maximum allowed PWM (`0`–`255`).
 - `MOTOR_CMD_TIMEOUT_MS = 1000UL`: Automatically stops both motors if no new motor command is received for 1 second (`0UL` disables the watchdog and keeps them running until `s`/`o 0 0`).
 

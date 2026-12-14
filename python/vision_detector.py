@@ -9,6 +9,7 @@ Designed for the 4 GB Arduino UNO Q:
 from __future__ import annotations
 
 import ast
+import base64
 import gc
 import io
 import json
@@ -443,6 +444,8 @@ class VisionController:
 
         self._frame_lock = threading.Lock()
         self._latest_jpg: bytes | None = None
+        self._latest_raw_rgb: np.ndarray | None = None
+        self._latest_raw_bbox: tuple[int, int, int, int] | None = None
         self._target: dict[str, Any] = {
             "mode": "off",
             "target": "all",
@@ -482,6 +485,29 @@ class VisionController:
     def get_tracking_target(self) -> dict[str, Any]:
         with self._frame_lock:
             return dict(self._target)
+
+    def capture_target_b64(self, pad_frac: float = 0.10) -> tuple[str | None, tuple[int, int, int, int] | None, float]:
+        """Return (base64_jpeg, bbox, ts) of the latest un-annotated frame (cropped to target bbox if valid)."""
+        with self._frame_lock:
+            rgb = None if self._latest_raw_rgb is None else self._latest_raw_rgb.copy()
+            bbox = self._latest_raw_bbox
+            ts = float(self._target.get("ts", 0.0))
+        if rgb is None:
+            return None, None, 0.0
+        fh, fw = rgb.shape[:2]
+        roi = rgb
+        if bbox is not None:
+            x1, y1, x2, y2 = bbox
+            pw = int(round((x2 - x1) * pad_frac))
+            ph = int(round((y2 - y1) * pad_frac))
+            cx1, cy1 = max(0, x1 - pw), max(0, y1 - ph)
+            cx2, cy2 = min(fw, x2 + pw), min(fh, y2 + ph)
+            if (cx2 - cx1) >= 24 and (cy2 - cy1) >= 24:
+                roi = rgb[cy1:cy2, cx1:cx2]
+        jpg = _encode_jpeg(roi, quality=88)
+        if not jpg:
+            return None, bbox, ts
+        return base64.b64encode(jpg).decode("ascii"), bbox, ts
 
     def get_depth_stats(self) -> dict[str, Any]:
         """Fetch latest depth_stats.json from the active stream host (cached 0.25s)."""
@@ -726,6 +752,8 @@ class VisionController:
                 self._unload_detector()
                 with self._frame_lock:
                     self._latest_jpg = None
+                    self._latest_raw_rgb = None
+                    self._latest_raw_bbox = None
                     self._target = {"mode": "off", "target": target, "found": False, "err_x": 0.0, "err_y": 0.0, "h_frac": 0.0, "area": 0.0, "conf": 0.0, "fw": 0, "fh": 0, "ts": time.time()}
                     self._stats = {"mode": "off", "target": target, "count": 0, "labels": [], "ms": 0.0, "error": None, "ts": time.time()}
                 self._wake.wait(timeout=0.5)
@@ -809,6 +837,8 @@ class VisionController:
             jpg = _encode_jpeg(annotated, quality=80)
             with self._frame_lock:
                 self._target = tgt_info
+                self._latest_raw_rgb = frame_rgb
+                self._latest_raw_bbox = dets[0]["bbox"] if dets else None
                 if jpg:
                     self._latest_jpg = jpg
                 self._stats = {

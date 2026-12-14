@@ -15,7 +15,7 @@ MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 IMG_SIZE = 256
 THRESHOLD = 0.97          # below this, model 2 is also tried
 MIN_CONF = 60.0           # % ; below this -> "Unsure", no spray
-SPRAY_MS_DISEASED = 2500  # pump time for a diseased leaf (ms)
+SPRAY_MS_DISEASED = 3000  # pump time for a diseased leaf (ms)
 
 CLASSES1 = [
     'Corn__common_rust', 'Corn__gray_leaf_spot', 'Corn__healthy',

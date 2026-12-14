@@ -35,21 +35,21 @@ constexpr uint32_t SERIAL_BAUD_RATE = 115200;
 //    Turn Left: (-pwm, +pwm) | Turn Right: (+pwm, -pwm)
 // ============================================================================
 // --- Motor 1 (Left Driver) Pins ---
-constexpr uint8_t MOTOR1_RPWM_PIN = 2;
-constexpr uint8_t MOTOR1_LPWM_PIN = 3;
-constexpr uint8_t MOTOR1_R_EN_PIN = 4;
-constexpr uint8_t MOTOR1_L_EN_PIN = 5;
+constexpr uint8_t MOTOR1_RPWM_PIN = 6;
+constexpr uint8_t MOTOR1_LPWM_PIN = 7;
+constexpr uint8_t MOTOR1_R_EN_PIN = 8;
+constexpr uint8_t MOTOR1_L_EN_PIN = 9;
 
 // --- Motor 2 (Right Driver) Pins ---
-constexpr uint8_t MOTOR2_RPWM_PIN = 6;
-constexpr uint8_t MOTOR2_LPWM_PIN = 7;
-constexpr uint8_t MOTOR2_R_EN_PIN = 8;
-constexpr uint8_t MOTOR2_L_EN_PIN = 9;
+constexpr uint8_t MOTOR2_RPWM_PIN = 2;
+constexpr uint8_t MOTOR2_LPWM_PIN = 3;
+constexpr uint8_t MOTOR2_R_EN_PIN = 4;
+constexpr uint8_t MOTOR2_L_EN_PIN = 5;
 
 // --- Easy Direction Configuration ---
 // Set to true if a motor spins opposite to rover forward when given +PWM.
-constexpr bool MOTOR1_REVERSE = true;  // false = normal, true = reversed
-constexpr bool MOTOR2_REVERSE = false;  // false = normal, true = reversed
+constexpr bool MOTOR1_REVERSE = false;  // false = normal, true = reversed
+constexpr bool MOTOR2_REVERSE = true;   // false = normal, true = reversed
 
 // --- Motor Speed & Safety Settings ---
 constexpr uint8_t DEFAULT_MOTOR_PWM = 80;  // Default PWM (0-255) for FWD/REV/LEFT/RIGHT
@@ -59,8 +59,8 @@ constexpr uint8_t MAX_MOTOR_PWM = 255;      // Upper PWM limit (0-255)
 // ============================================================================
 // 4. BUZZER CONFIGURATION
 // ============================================================================
-// Note: Pin 8 is currently assigned to MOTOR2_R_EN_PIN above. Keep BUZZER_PIN
-// on a free pin (e.g. 10), or move MOTOR2_R_EN_PIN if buzzer is wired to 8.
+// Note: Pin 8 is currently assigned to MOTOR1_R_EN_PIN above. Keep BUZZER_PIN
+// on a free pin (e.g. 10), or move MOTOR1_R_EN_PIN if buzzer is wired to 8.
 constexpr uint8_t BUZZER_PIN = 10;
 constexpr bool BUZZER_IS_PASSIVE = true;          // true for tone()-based melodies
 constexpr uint16_t BUZZER_DEFAULT_FREQ_HZ = 659;

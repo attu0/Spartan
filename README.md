@@ -23,17 +23,28 @@ Traversing rugged, unstructured terrain — agricultural fields, mining sites, h
 
 The All Terrain Rover is an Unmanned Ground Vehicle (UGV) built for navigating rough terrain while performing precise manipulation tasks. It uses a track-based locomotion system on an aluminum chassis with 3D-printed tracks, giving it smoother impact absorption and stability across uneven ground compared to wheeled platforms.
 
-Mounted on top is a 4-DOF robotic arm, actuated by NEMA17 stepper motors and an MG996R servo through a CNC shield, capable of high-precision positional movement for tasks like object sorting, targeted spraying, and sampling.
+Mounted on top is a **3-DOF / 4-stepper robotic arm** (Base `X`, counter-rotating Shoulder `Z+A`, and End Effector/Wrist `Y`) driven by NEMA17 stepper motors through a CNC Shield V3 on the Arduino UNO Q MCU, with the AR0144 stereo camera mounted on the end effector for targeted inspection and visual servoing.
 
-The system is controlled through a local web dashboard hosted on the Arduino UNO Q, which streams a live video feed from an onboard stereo AR0144 camera and lets an operator teleoperate both the rover and the arm in real time. The UNO Q acts as the central brain — directly driving the arm and handling vision — while an Arduino Mega runs dedicated locomotion firmware for the tracks, executing movement commands sent from the UNO Q.
+The system is controlled through a local **Arduino App Lab WebUI** dashboard hosted on the Arduino UNO Q (`:7000`), which streams live RGB, stereo depth (`:8081`), and vision-detection (`:8082` / `/vision_state`) feeds while running autonomous missions onboard:
+- **GPS + IMU Waypoint Navigation** (`TinyGPSPlus` + 200 Hz Madgwick AHRS)
+- **Eye-in-Hand Face Tracking** (MediaPipe / LiteRT BlazeFace with move-and-settle anti-overshoot)
+- **Person Following** (`YOLO11n` `person` + stereo depth safety stop)
+- **Autonomous Plant Scan & 3-Second Spray** (`YOLO11n` `potted plant` → cascaded TFLite leaf-disease CNN → 3 s water pump relay spray if diseased, skip if healthy)
+
+The UNO Q acts as the central brain — directly driving the arm steppers, reading GPS/IMU via its onboard MCU (`sketch/`), and running vision/autonomy — while an Arduino Mega 2560 runs dedicated differential-drive locomotion, encoder, buzzer, and spray-relay firmware (`mega_code/`) with a 1-second hardware command watchdog.
 
 ## Key Features
 
-- **Track-based locomotion** on an aluminum chassis with 3D-printed tracks for stability on uneven ground
-- **4-DOF robotic arm** driven by NEMA17 steppers and an MG996R servo for precise manipulation
-- **Live stereo camera feed** (AR0144) with local depth estimation
-- **Web-based teleoperation** dashboard (Streamlit) usable on both mobile and desktop
-- **Split control architecture** — UNO Q for arm and vision, Arduino Mega for rover locomotion
+- **Track-based locomotion** on an aluminum chassis with 3D-printed tracks and BTS7960/IBT-2 dual motor drivers
+- **4-stepper robotic arm** (`X` base, `Z+A` shoulder, `Y` end effector) driven via CNC Shield V3 & `AccelStepper`
+- **Live AR0144 stereo camera & denoised depth** (`spartan_depth_cam` ROS 2 package + standalone fallback) with `DIST:` / `MIN:` telemetry
+- **Onboard AI & Autonomy:**
+  - **GPS + IMU Waypoint Missions** with persistent route storage (`routes.json`)
+  - **Eye-in-Hand Face Tracking** (MediaPipe / LiteRT BlazeFace across Base, Mid `Z+A`, and End Effector `Y`)
+  - **YOLO11n Object Detection & Person Following** with stereo-depth collision stopping
+  - **Plant Disease CNN & Targeted Spraying** (two-stage TFLite leaf classifier triggering a 3 s Mega relay pulse on diseased plants)
+- **WebUI Dashboard + Sim Mode** (`assets/`) usable on mobile and desktop with real-time telemetry, resource charts, and hardware safety watchdogs (0.5 s UNO Q watchdog + 1.0 s Mega serial watchdog)
+- **Split control architecture** — UNO Q (Linux + MCU) for arm, sensors, vision, and autonomy; Arduino Mega 2560 for rover tracks, relay, buzzer, and wheel encoders
 
 ## Bill of Materials
 
@@ -59,18 +70,18 @@ The system is controlled through a local web dashboard hosted on the Arduino UNO
 ### Signal Flow
 
 ```text
-Rover motors          → Arduino Mega
-Arduino Mega          → UNO Q (via USB hub, serial)
-Robotic arm motors    → CNC shield (mounted on UNO Q)
-Stereo camera         → USB hub → UNO Q
+Rover tracks + pump relay + buzzer + encoders → Arduino Mega 2560 (mega_code/, 115200 baud USB serial, 1s watchdog)
+Arduino Mega 2560                           ↔ UNO Q Linux (python/main.py via MegaLink)
+Robotic arm steppers (X, Y, Z+A)            ← CNC Shield V3 ← UNO Q MCU (sketch/arm_control.cpp)
+GPS (Serial1) + IMU/Mag (I2C)               → UNO Q MCU (sketch/gps_sensor.cpp, imu_sensor.cpp) ↔ Bridge
+Stereo camera (AR0144 on end effector)      → USB hub → UNO Q (spartan_depth_cam ROS 2 + vision_detector.py)
 ```
 
 ### UNO Q
-
-- Drives the arm directly
-- Talks to the Mega serially for rover control
-- Processes the onboard stereo depth feed
-- Hosts the control dashboard over Streamlit
+- Directly steps the arm (`X`, `Y`, `Z+A`) and reads GPS + 9-DOF Madgwick IMU on the MCU (`sketch/`)
+- Talks to the Mega over USB serial (`MegaLink`, 200 ms keepalive) for rover motion, spray relay, and buzzer
+- Runs ROS 2 `spartan_depth_cam` (or standalone depth), `VisionController` (YOLO11n / Face), and `leaf_model.py` (TFLite disease CNN)
+- Hosts the WebUI dashboard (`assets/` on `:7000`) and autonomous mission loops (`waypoint_nav.py`, `face_track`, `person_follow`, `plant_spray`)
 
 ### Block Diagram & Circuit Schematic
 
@@ -84,11 +95,12 @@ Stereo camera         → USB hub → UNO Q
 
 ## Code Structure
 
-- **`setup()`** — initializes the NEMA17 motors and the MG996R servo responsible for arm control
-- **OpenCV** — accesses the camera and streams the feed to the web dashboard
-- **`loop()`** — continuously drives the NEMA17 motors
-- **pyserial** — talks to the Arduino Mega and sends rover movement commands
-- **Mega firmware** — runs dedicated rover locomotion control code
+- **`sketch/`** — UNO Q MCU firmware (`sketch.ino`, `arm_control.cpp`, `imu_sensor.cpp`, `gps_sensor.cpp`) communicating with Python via `Bridge`
+- **`mega_code/`** — PlatformIO firmware for Arduino Mega 2560 (BTS7960 differential drive with 1 s watchdog, encoders, relay, buzzer; see [`mega_code/README.md`](mega_code/README.md))
+- **`python/`** — UNO Q Python backend (`main.py`, `waypoint_nav.py`, `route_store.py`, `vision_detector.py`, `leaf_model.py`) + ROS 2 packages (`src/spartan/spartan_depth_cam`, `spartan_description`, `spartan_bringup`)
+- **`assets/`** — WebUI frontend (`index.html`, `app.js`, `style.css`, Leaflet map) with live telemetry, Sim Mode, and mission controls
+- **`docker/`** — ROS 2 Jazzy container setup for `spartan_depth_cam`
+- **`test/`** — Unit tests for waypoint navigation & route storage (`pytest`) plus hardware sketch tests
 
 ## Demo Video
 

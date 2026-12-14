@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="libs/leaflet/leaflet.css">
-  <link rel="stylesheet" href="style.css?v=3">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 
@@ -117,6 +117,7 @@
               <div class="auto-btn-row">
                 <button class="btn-auto-toggle" id="roverAutoBtn">🤖 Start Auto Patrol</button>
                 <button class="btn-auto-toggle" id="roverFollowBtn" title="Follow detected person using YOLO + stereo depth">🚶 Follow Person</button>
+                <button class="btn-auto-toggle" id="roverPlantSprayBtn" title="Detect plants -> Leaf CNN -> Spray 3s if diseased, skip if healthy">🌿 Plant Spray</button>
               </div>
             </div>
           </div>
@@ -260,6 +261,7 @@
             <button class="btn-secondary" id="faceTrackBtn" title="Track detected face with the robotic arm">🎯 Track</button>
             <button class="btn-secondary" id="yoloDetBtn" title="YOLO Object Detection on live camera feed">🎯 YOLO</button>
             <button class="btn-secondary" id="personFollowBtn" title="Follow detected person with the rover">🚶 Follow</button>
+            <button class="btn-secondary" id="plantSprayBtn" title="Auto detect plants, scan CNN, spray 3s if diseased">🌿 Spray</button>
             <label class="btn-secondary" style="cursor:pointer;">
               Upload<input type="file" id="leafUpload" accept="image/*" style="display:none;" />
             </label>
@@ -762,6 +764,6 @@
 
   <script src="libs/socket.io.min.js"></script>
   <script src="libs/leaflet/leaflet.js"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

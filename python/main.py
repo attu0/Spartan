@@ -130,10 +130,12 @@ state = {
     "arm_auto": False,
     "face_track": False,
     "person_follow": False,
+    "plant_spray": False,
     "rover_auto_token": 0,
     "arm_auto_token": 0,
     "face_track_token": 0,
     "person_follow_token": 0,
+    "plant_spray_token": 0,
     "timed_drive_active": False,
     "timed_drive_token": 0,
     "timed_left": 0.0,
@@ -617,6 +619,15 @@ def _cancel_person_follow_locked():
     return was_pf
 
 
+def _cancel_plant_spray_locked():
+    """Cancel active autonomous plant scan & spray mission while holding `lock`."""
+    was_ps = state["plant_spray"]
+    if was_ps:
+        state["plant_spray"] = False
+        state["plant_spray_token"] += 1
+    return was_ps
+
+
 # ---------------- Socket handlers ----------------
 def on_drive(sid, data):
     with lock:
@@ -624,6 +635,7 @@ def on_drive(sid, data):
         was_timed = state["timed_drive_active"]
         was_wp = _cancel_waypoint_locked()
         was_pf = _cancel_person_follow_locked()
+        was_ps = _cancel_plant_spray_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -642,6 +654,8 @@ def on_drive(sid, data):
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "manual_override"})
     if was_pf:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
 
 
 def on_estop(sid, data):
@@ -655,6 +669,7 @@ def on_estop(sid, data):
         was_wp = _cancel_waypoint_locked()
         was_ft = _cancel_face_track_locked()
         was_pf = _cancel_person_follow_locked()
+        was_ps = _cancel_plant_spray_locked()
         state["timed_left"] = 0.0
         state["timed_right"] = 0.0
         state["relay"] = False
@@ -670,6 +685,8 @@ def on_estop(sid, data):
         _send_ui_safe("face_track_state", {"active": False, "status": "off"})
     if was_pf:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
     _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "estop"})
@@ -714,6 +731,7 @@ def on_rover_auto(sid, data):
         was_timed = state["timed_drive_active"]
         was_wp = _cancel_waypoint_locked()
         was_pf = _cancel_person_follow_locked()
+        was_ps = _cancel_plant_spray_locked()
         if was_timed:
             state["timed_drive_active"] = False
             state["timed_drive_token"] += 1
@@ -728,6 +746,8 @@ def on_rover_auto(sid, data):
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "auto_patrol"})
     if was_pf:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
     if not enabled:
         _send_ui_safe("rover_auto_state", {"active": False})
         log("Rover Auto Patrol: OFF")
@@ -1109,6 +1129,14 @@ def on_vision_mode(sid, data):
         if was_pf:
             _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
             log("Rover Person Follow: OFF (vision mode changed)")
+    if res["mode"] != "yolo" or res["target"] != "potted plant":
+        with lock:
+            was_ps = _cancel_plant_spray_locked()
+            if was_ps:
+                stop_motors()
+        if was_ps:
+            _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
+            log("Plant Spray Patrol: OFF (vision mode changed)")
 
 
 def on_get_vision_state():
@@ -1190,6 +1218,7 @@ def on_timed_drive(sid, data):
         was_auto = state["rover_auto"]
         was_wp = _cancel_waypoint_locked()
         was_pf = _cancel_person_follow_locked()
+        was_ps = _cancel_plant_spray_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -1215,6 +1244,8 @@ def on_timed_drive(sid, data):
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "timed_drive"})
     if was_pf:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
 
     if left_pwm == 0 and right_pwm == 0:
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
@@ -1491,6 +1522,7 @@ def on_waypoint_mission(sid, data):
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
         was_pf = _cancel_person_follow_locked()
+        was_ps = _cancel_plant_spray_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -1509,6 +1541,8 @@ def on_waypoint_mission(sid, data):
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_pf:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
 
     log(f"Waypoint mission started ({len(waypoints)} points)")
     threading.Thread(
@@ -1678,6 +1712,7 @@ def on_person_follow(sid, data):
         was_auto = state["rover_auto"]
         was_timed = state["timed_drive_active"]
         was_wp = _cancel_waypoint_locked()
+        was_ps = _cancel_plant_spray_locked()
         if was_auto:
             state["rover_auto"] = False
             state["rover_auto_token"] += 1
@@ -1696,6 +1731,8 @@ def on_person_follow(sid, data):
         _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
     if was_wp:
         _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "person_follow"})
+    if was_ps:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
 
     if not enabled:
         _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
@@ -1717,9 +1754,265 @@ def on_person_follow(sid, data):
     threading.Thread(target=_run_person_follow, args=(token, opts), daemon=True).start()
 
 
+def decide_plant_spray_action(cnn_res, spray_ms=3000):
+    """Decide from leaf CNN output whether to spray ('spray', ms) or skip ('skip', 0)."""
+    if not isinstance(cnn_res, dict):
+        return "skip", 0
+    if int(cnn_res.get("sprayMs", 0)) > 0:
+        return "spray", max(500, int(spray_ms))
+    return "skip", 0
+
+
+def _plant_spray_sleep(token, duration_s):
+    end_t = time.monotonic() + duration_s
+    while time.monotonic() < end_t:
+        time.sleep(min(0.05, max(0.0, end_t - time.monotonic())))
+        with lock:
+            if not state["plant_spray"] or state["plant_spray_token"] != token:
+                return False
+            if state["linear"] or state["angular"]:
+                state["last_cmd"] = time.time()
+    return True
+
+
+def _set_spray_relay(on, duration_ms=0):
+    with lock:
+        state["relay"] = bool(on)
+    if on and duration_ms > 0:
+        mega.send_once(f"r p {int(duration_ms)}")
+    else:
+        mega.send_once("r 1" if on else "r 0")
+    _send_ui_safe("relay_state", {"on": bool(on)})
+
+
+def _run_plant_spray(token, opts):
+    """Autonomous Plant Detect -> Capture -> Leaf CNN -> 3s Relay Spray or Skip -> Move Next loop."""
+    scan_speed = _clamp_num(opts.get("scanSpeed"), 0.2, 0.8, 0.42)
+    turn_speed = _clamp_num(opts.get("turnSpeed"), 0.2, 0.8, 0.48)
+    inspect_h_frac = _clamp_num(opts.get("inspectHFrac"), 0.20, 0.75, 0.34)
+    inspect_dist_m = _clamp_num(opts.get("inspectDistM"), 0.5, 2.5, 1.10)
+    spray_ms = _clamp_num(opts.get("sprayMs"), 500, 10000, 3000, as_int=True)
+    advance_s = _clamp_num(opts.get("advanceS"), 0.8, 6.0, 2.2)
+
+    stats_cnt = {"scanned": 0, "diseased": 0, "healthy": 0}
+    last_push = 0.0
+    last_status = None
+
+    def push_state(status, extra=None):
+        nonlocal last_push, last_status
+        now_m = time.monotonic()
+        if status != last_status or (now_m - last_push >= 0.15):
+            last_status = status
+            last_push = now_m
+            payload = {"active": True, "status": status, **stats_cnt}
+            if extra:
+                payload.update(extra)
+            _send_ui_safe("plant_spray_state", payload)
+
+    def drive_cmd(lin, ang):
+        with lock:
+            if not state["plant_spray"] or state["plant_spray_token"] != token:
+                return False
+            state["linear"] = lin
+            state["angular"] = ang
+            state["last_cmd"] = time.time()
+            apply_drive()
+        return True
+
+    try:
+        while True:
+            with lock:
+                if not state["plant_spray"] or state["plant_spray_token"] != token:
+                    return
+
+            tgt = vision.get_tracking_target() if vision is not None else {"mode": "off", "found": False, "ts": 0.0}
+            now = time.time()
+            fresh = (
+                tgt.get("mode") == "yolo"
+                and tgt.get("target") == "potted plant"
+                and (now - float(tgt.get("ts", 0.0)) <= 0.65)
+            )
+            depth = vision.get_depth_stats() if vision is not None else {}
+            min_m = depth.get("min_m") if (now - float(depth.get("ts", 0.0)) <= 1.0) else None
+
+            if not fresh or not tgt.get("found"):
+                # Search by driving gently forward unless blocked by a close non-plant obstacle
+                if min_m is not None and min_m < 0.55:
+                    if not drive_cmd(0.0, 0.0):
+                        return
+                    push_state("blocked", {"min_m": min_m})
+                else:
+                    if not drive_cmd(scan_speed, 0.0):
+                        return
+                    push_state("searching", {"linear": scan_speed, "angular": 0.0, "min_m": min_m})
+                if not _plant_spray_sleep(token, 0.08):
+                    return
+                continue
+
+            err_x = float(tgt.get("err_x", 0.0))
+            h_frac = float(tgt.get("h_frac", 0.0))
+            area = float(tgt.get("area", 0.0))
+            close_enough = (
+                h_frac >= inspect_h_frac
+                or area >= 0.08
+                or (min_m is not None and min_m <= inspect_dist_m)
+            )
+
+            if not close_enough:
+                ang = 0.0 if abs(err_x) <= 0.12 else max(-turn_speed, min(turn_speed, -err_x * 0.8))
+                lin = 0.0 if abs(err_x) >= 0.48 else scan_speed
+                if not drive_cmd(lin, ang):
+                    return
+                push_state("approaching", {"linear": lin, "angular": ang, "err_x": round(err_x, 3), "min_m": min_m})
+                if not _plant_spray_sleep(token, 0.08):
+                    return
+                continue
+
+            # Center before capturing if severely off-axis while already close
+            if abs(err_x) > 0.35:
+                ang = -turn_speed if err_x > 0.0 else turn_speed
+                if not drive_cmd(0.0, ang):
+                    return
+                push_state("approaching", {"linear": 0.0, "angular": ang, "err_x": round(err_x, 3), "min_m": min_m})
+                if not _plant_spray_sleep(token, 0.08):
+                    return
+                continue
+
+            # 1. Stop & settle for crisp picture
+            if not drive_cmd(0.0, 0.0):
+                return
+            push_state("inspecting", {"linear": 0.0, "angular": 0.0})
+            if not _plant_spray_sleep(token, 0.35):
+                return
+
+            img_b64, _, _ = vision.capture_target_b64()
+            if not img_b64:
+                log("Plant Spray: no frame captured, continuing search")
+                if not _plant_spray_sleep(token, 0.2):
+                    return
+                continue
+
+            # 2. Run plant disease CNN models
+            try:
+                res = classify(img_b64)
+            except Exception as e:
+                log(f"Plant Spray CNN error: {e}")
+                if not _plant_spray_sleep(token, 0.5):
+                    return
+                continue
+
+            stats_cnt["scanned"] += 1
+            action, dur_ms = decide_plant_spray_action(res, spray_ms=spray_ms)
+            web_ui.send_message("cnn_result", res)
+            log(f"Plant #{stats_cnt['scanned']}: {res['title']} ({res['conf']}%) -> {action.upper()}")
+
+            # 3. Spray 3s if diseased, else skip if healthy/unsure
+            if action == "spray":
+                stats_cnt["diseased"] += 1
+                push_state("spraying", {"diagnosis": res["title"], "conf": res["conf"], "sprayMs": dur_ms})
+                _set_spray_relay(True, dur_ms)
+                ok = _plant_spray_sleep(token, dur_ms / 1000.0)
+                _set_spray_relay(False)
+                if not ok:
+                    return
+                mega.send_once("b p 150")
+            else:
+                stats_cnt["healthy"] += 1
+                push_state("skipping", {"diagnosis": res["title"], "conf": res["conf"]})
+                if not _plant_spray_sleep(token, 0.45):
+                    return
+
+            # 4. Advance past this plant so we don't re-detect and spray it again
+            push_state("advancing", {"linear": scan_speed, "angular": 0.0})
+            adv_end = time.monotonic() + advance_s
+            while time.monotonic() < adv_end:
+                d_snap = vision.get_depth_stats() if vision is not None else {}
+                d_min = d_snap.get("min_m") if (time.time() - float(d_snap.get("ts", 0.0)) <= 1.0) else None
+                if d_min is not None and d_min < 0.50:
+                    drive_cmd(0.0, 0.0)
+                    break
+                if not drive_cmd(scan_speed, 0.0):
+                    return
+                if not _plant_spray_sleep(token, 0.1):
+                    return
+    finally:
+        with lock:
+            if state["plant_spray_token"] == token:
+                state["plant_spray"] = False
+            was_relay = state["relay"]
+            state["relay"] = False
+            stop_motors()
+        if was_relay:
+            mega.send_once("r 0")
+            _send_ui_safe("relay_state", {"on": False})
+
+
+def on_plant_spray(sid, data):
+    payload = data if isinstance(data, dict) else {}
+    enabled = bool(payload.get("enabled", False))
+
+    if enabled and vision is None:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "error", "error": "Vision unavailable"})
+        log("Plant Spray unavailable: VisionController failed to load")
+        return
+    if enabled and classify is None:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "error", "error": "Leaf CNN model unavailable"})
+        log("Plant Spray unavailable: leaf_model failed to load")
+        return
+
+    with lock:
+        was_auto = state["rover_auto"]
+        was_timed = state["timed_drive_active"]
+        was_wp = _cancel_waypoint_locked()
+        was_pf = _cancel_person_follow_locked()
+        if was_auto:
+            state["rover_auto"] = False
+            state["rover_auto_token"] += 1
+        if was_timed:
+            state["timed_drive_active"] = False
+            state["timed_drive_token"] += 1
+        state["plant_spray"] = enabled
+        state["plant_spray_token"] += 1
+        token = state["plant_spray_token"]
+        if not enabled:
+            stop_motors()
+            if state["relay"]:
+                state["relay"] = False
+                mega.send_once("r 0")
+                _send_ui_safe("relay_state", {"on": False})
+
+    if was_auto:
+        _send_ui_safe("rover_auto_state", {"active": False})
+    if was_timed:
+        _send_ui_safe("timed_drive_state", {"active": False, "left_pwm": 0, "right_pwm": 0, "remaining_ms": 0})
+    if was_wp:
+        _send_ui_safe("waypoint_state", {"active": False, "status": "stopped", "reason": "plant_spray"})
+    if was_pf:
+        _send_ui_safe("person_follow_state", {"active": False, "status": "off"})
+
+    if not enabled:
+        _send_ui_safe("plant_spray_state", {"active": False, "status": "off"})
+        log("Plant Spray Patrol: OFF")
+        return
+
+    if payload.get("feed_host"):
+        vision.set_feed_host(payload.get("feed_host"))
+    vision.set_mode("yolo", "potted plant")
+
+    opts = {
+        "scanSpeed": payload.get("scanSpeed", min(0.45, config["patrolSpeed"])),
+        "turnSpeed": payload.get("turnSpeed", min(0.50, config["patrolSpeed"])),
+        "sprayMs": payload.get("sprayMs", 3000),
+        "advanceS": payload.get("advanceS", 2.2),
+    }
+    log("Plant Spray Patrol: ON (Detect plant -> CNN -> 3s spray if diseased)")
+    threading.Thread(target=_run_plant_spray, args=(token, opts), daemon=True).start()
+
+
 for name, fn in [("drive", on_drive), ("estop", on_estop), ("arm_dir", on_arm_dir),
                  ("rover_auto", on_rover_auto), ("arm_auto", on_arm_auto),
                  ("face_track", on_face_track), ("person_follow", on_person_follow),
+                 ("plant_spray", on_plant_spray),
                  ("waypoint_mission", on_waypoint_mission),
                  ("route_list", on_route_list), ("route_save", on_route_save),
                  ("route_load", on_route_load), ("route_delete", on_route_delete),
