@@ -13,6 +13,7 @@ Traversing rugged, unstructured terrain — agricultural fields, mining sites, h
 - [Bill of Materials](#bill-of-materials)
 - [System Architecture & Circuit](#system-architecture--circuit)
 - [Code Structure](#code-structure)
+- [Control Logic & System Behavior](#control-logic--system-behavior)
 - [Demo Video](#demo-video)
 - [Testing & Results](#testing--results)
 - [Challenges, Learnings & Future Improvements](#challenges-learnings--future-improvements)
@@ -213,3 +214,121 @@ Gratitude to the open-source repositories that inspired this project — well wo
 ## :raised_hands: Contributing
 
 Issues or PRs are always welcome!
+
+---
+
+## Control Logic & System Behavior
+
+This guide explains **what each part of Spartan is**, **which button or sensor triggers what**, and **how every autonomous control loop works** under the hood.
+
+### 1. What Is What (Subsystem Map)
+
+| Component | Where It Lives | Role |
+|---|---|---|
+| **WebUI Dashboard** | `assets/` (`:7000`) | Browser UI for manual driving, arm control, map waypoint planning, camera feeds, Sim Mode, and live logs. |
+| **UNO Q Python Brain** | `python/main.py` | Central coordinator: handles Socket.IO UI commands, runs all autonomous loops, talks to the Mega (`MegaLink` @ 115200 baud), and calls the UNO Q MCU (`Bridge`). |
+| **UNO Q Onboard MCU** | `sketch/` | Real-time microcontroller running `AccelStepper` arm control (`X`, `Y`, `Z+A`), 1 Hz GPS (`Serial1`), and ~200 Hz Madgwick 9-DOF/6-DOF IMU fusion (`I2C`). |
+| **Arduino Mega 2560** | `mega_code/` | Dedicated track motor controller (`MOTOR1` Left pins `6–9`, `MOTOR2` Right pins `2–5`), water pump relay (pin `11`), buzzer (pin `10`), and wheel encoders (pins `20–21`). |
+| **Stereo Depth Server** | `python/src/spartan/spartan_depth_cam/` (`:8081`) | ROS 2 `stereo_node` + `mjpeg_server` (or `STANDALONE_DEPTH=1` in `main.py`) serving `/stream.mjpg`, denoised `/depth.mjpg`, and `/depth_stats.json` (`center_m`, `min_m`, `mean_m`). |
+| **Vision Detector** | `python/vision_detector.py` (`:8082` + `/vision_state`) | Mutually-exclusive detector running either **Face** (`blaze_face_short_range.tflite` via MediaPipe or LiteRT) or **YOLO11n** (`yolo11n.onnx`). Only one detector stays in RAM at a time. |
+| **Leaf Disease CNN** | `python/leaf_model.py` | Cascaded TFLite crop disease classifier (`50_40.tflite` → `50_20.tflite` fallback if confidence `< 0.97`; `< 60%` returns `Unsure - rescan`). |
+
+---
+
+### 2. What Triggers What (Quick Reference)
+
+| Dashboard Control | Event / Backend Handler | Hardware / Action Triggered |
+|---|---|---|
+| **Joystick / D-Pad / `WASD` / Arrows** | `drive` → `on_drive()` | Computes differential PWM (`wheel_pwms`) and sends `o <left> <right>` to Mega; cancels any active autonomous rover mode. |
+| **Arm Sliders / Hold Buttons** | `arm_dir` → `on_arm_dir()` | Sends `-1 / 0 / +1` direction via `Bridge` to `sketch/` (`X` base, `Z+A` shoulder, `Y` end effector); cancels Arm Auto / Face Track. |
+| **`⚡ Relay`** | `relay` → `on_relay()` | Toggles Mega pin `11` (`r 1` / `r 0`) to switch the water pump / spray relay. |
+| **`🔊 Buzzer`** | `buzzer` → `on_buzzer()` | Drives Mega passive buzzer pin `10` (`b 1` / `b 0` / `b p <ms>`). |
+| **`📹 Live` / `🌊 Depth`** | Browser `<img>` + fetch (`:8081`) | Displays rectified left camera (`/stream.mjpg`) or denoised colorized depth (`/depth.mjpg`) + `DIST:`/`MIN:` depth stats. |
+| **`👤 Face` / `🎯 YOLO`** | `vision_mode` → `on_vision_mode()` | Loads Face or YOLO11n detector on UNO Q and streams annotated `/detect.mjpg` (with `/vision_state` fallback on `:7000`). |
+| **`Scan Leaf (CNN)`** | `cnn_predict` → `on_cnn_predict()` | Captures current frame (or uploaded image), runs `leaf_model.classify()`, updates confidence gauge and scan report log. |
+| **`🛑 E-STOP`** | `estop` → `on_estop()` | Immediately halts rover motors, all arm steppers, relay, buzzer, and every autonomous mode. |
+
+---
+
+### 3. Autonomous Control Logics
+
+#### A. Plant Scan & 3-Second Spray (`🌿 Plant Spray` / `🌿 Spray`)
+Implemented in [`_run_plant_spray()`](python/main.py), [`decide_plant_spray_action()`](python/main.py), [`capture_target_b64()`](python/vision_detector.py), and [`classify()`](python/leaf_model.py):
+
+```mermaid
+flowchart TD
+    S["Start: Set Vision -> YOLO (potted plant)"] --> SEARCH
+    SEARCH["SEARCHING: Drive forward gently (scanSpeed)<br/>Pause if non-plant depth min_m < 0.55 m"] -->|Plant detected| CHK{"Close enough?<br/>h_frac >= 0.34 OR area >= 0.08<br/>OR min_m <= 1.10 m"}
+    CHK -- No --> APP["APPROACHING: Steer toward err_x<br/>(pivot if |err_x| >= 0.48, else cruise)"] --> SEARCH
+    CHK -- Yes --> CTR{"|err_x| > 0.35?"}
+    CTR -- Yes --> APP
+    CTR -- No --> INSP["INSPECTING: Stop motors, settle 0.35 s<br/>Capture clean un-annotated plant ROI"]
+    INSP --> CNN["Run Leaf Disease CNN<br/>(50_40.tflite -> 50_20.tflite cascade)"]
+    CNN -->|"Diseased (conf >= 60%, sprayMs > 0)"| SPRAY["SPRAYING: Keep rover stopped<br/>Pulse Mega relay ON for 3.0 s (r p 3000)<br/>Turn relay OFF + short beep"]
+    CNN -->|"Healthy or Unsure (< 60%)"| SKIP["SKIPPING: Do not spray<br/>Log result & update UI"]
+    SPRAY --> ADV["ADVANCING: Drive forward 2.2 s past plant<br/>(stop early if obstacle < 0.50 m)"]
+    SKIP --> ADV
+    ADV --> SEARCH
+```
+
+- **Why clean ROI capture matters:** `capture_target_b64()` crops the **un-annotated** camera frame around the detected plant (with 10% padding) before sending it to the leaf CNN so YOLO's green bounding box never affects disease classification.
+- **Why `ADVANCING` exists:** After inspecting/spraying a plant, the rover drives forward (`2.2 s`) so the same plant leaves the camera view instead of being re-scanned and sprayed repeatedly.
+- **Safety:** Cancelling, switching camera mode/target, manual driving, or hitting E-STOP immediately stops the motors and forces the spray relay OFF (`r 0`).
+
+---
+
+#### B. Rover Person Following (`🚶 Follow Person` / `🚶 Follow`)
+Implemented in [`_run_person_follow()`](python/main.py) and [`compute_person_follow_cmd()`](python/main.py):
+
+1. Automatically switches `VisionController` to `YOLO11n` filtered to COCO class `0` (`person`), sorting detections so `dets[0]` is the largest/closest person.
+2. Polls `:8081/depth_stats.json` (`min_m`, cached 0.25 s) alongside `err_x` and `h_frac` (`bbox_height / frame_height`) at **15 Hz**:
+   - **No person / stale frame (`> 0.65 s`):** Stops motors (`linear = 0, angular = 0`, status `searching`).
+   - **Too close safety stop:** If `min_m < 0.85 m` **or** `h_frac >= 0.62`, sets `linear = 0` (holds gap, only turning in place if the person steps sideways).
+   - **Large horizontal offset (`|err_x| >= 0.45`):** Pivots in place (`linear = 0`, `angular = ±turnSpeed`).
+   - **Normal follow (`0.12 < |err_x| < 0.45` or centered):** Steers proportionally (`-err_x * steerKp`) and drives forward scaled down during turns.
+
+---
+
+#### C. Eye-in-Hand Arm Face Tracking (`🎯 Track Face` / `🎯 Track`)
+Implemented in [`_run_face_track()`](python/main.py), [`compute_face_track_dirs()`](python/main.py), and [`compute_face_track_motion()`](python/main.py):
+
+1. Automatically enables Face detection (`blaze_face_short_range.tflite`, selecting the largest face as `dets[0]`).
+2. **Coordinated 3-axis visual servoing** (camera mounted on the end effector):
+   - **Base (`X`)** pans left/right to zero horizontal offset `err_x` (`0.14` / `0.18` hysteresis deadband).
+   - **Middle joint (`Shoulder Z+A`)** + **Wrist (`End Effector Y`)** both contribute to vertical tracking (`err_y`) in the default **Mid + End Eff** (`both`) mode: Shoulder engages for larger vertical offsets (`> 0.16 / 0.20`), while End Effector finishes fine centering down to `0.14 / 0.18`.
+   - Independent **Inv Base**, **Inv Mid**, and **Inv End** checkboxes in Arm → Auto let you flip any joint's direction without rewiring.
+3. **Move-and-settle anti-overshoot loop:**
+   - Scales stepper speed (`14–45` steps/s) and pulse width (`45–130 ms`) with error magnitude.
+   - Pulses the steppers, immediately halts all joints via single-RPC `mcu("stop_all")`, and **waits stationary up to `220 ms` for a post-move detection frame** (`ts > move_done_ts`) before stepping again—preventing camera-latency overshoot.
+
+---
+
+#### D. GPS + IMU Waypoint Navigation (`📍 Waypoint`)
+Implemented in [`_run_waypoint_mission()`](python/main.py) and [`compute_waypoint_cmd()`](python/waypoint_nav.py):
+
+1. **Launch gates:** Unless forced, requires `imu_diag["mission_ready"]` (boot gyro bias + 3D compass calibration + heading lock complete) and a valid 1 Hz GPS fix.
+2. **10 Hz steering loop** (runs completely onboard UNO Q even if the browser closes):
+   - Computes great-circle distance (`haversine_m`) and forward azimuth (`bearing_deg`), compared against North-referenced `imu["yaw"]`.
+   - `|heading_error| > 35°` → pivots in place; `<= 35°` → drives forward with proportional steering, slowing near target.
+   - `dist_m <= arrivalRadiusM` (default `2.5 m`) → stops (or passes straight through if `pass_through` is enabled), optionally beeps, pauses `1.0 s`, and advances to the next waypoint (up to 50 waypoints, saved in `python/routes.json`).
+3. **Failsafes:** Aborts and stops motors if GPS (`> 3.0 s`) or IMU (`> 2.0 s`) stops updating.
+
+---
+
+#### E. Timed Auto Patrol & Arm Auto Sweep
+- **Auto Patrol (`🤖 Start Auto Patrol`):** Requires IMU `mission_ready`, then loops an open-loop timed sequence (`Forward 2.5 s → Pause 0.6 s → Right 1.2 s → Pause 0.6 s → Forward 2.5 s → Pause 0.6 s → Left 1.2 s → Pause 0.6 s`).
+- **Arm Auto Sweep (`🤖 Start Auto Sweep`):** Loops an open-loop timed arm sequence (`Sweep Right → Dip & Scan → Hold → Sweep Left → Dip & Scan → Hold`).
+
+---
+
+### 4. Safety, Priorities & Hardware Watchdogs
+
+1. **Override priority (highest wins immediately):**
+   - **E-STOP** stops rover motors, all arm steppers, relay, buzzer, and every active mission.
+   - **Manual rover controls** (Joystick, D-Pad, keyboard, Timed PWM) immediately cancel Auto Patrol, Waypoint Mission, Person Follow, and Plant Spray.
+   - **Manual arm controls** (Sliders, joint hold buttons, Stop Arm) immediately cancel Arm Auto Sweep and Face Tracking.
+   - **All autonomous rover modes** (Patrol, Waypoint, Person Follow, Plant Spray) are mutually exclusive; **all autonomous arm modes** (Arm Sweep, Face Track) are mutually exclusive.
+2. **Two-tier motor watchdog:**
+   - **UNO Q (`WATCHDOG_S = 0.5 s`):** Stops rover/arm if browser manual commands stop arriving (autonomous loops refresh `last_cmd` internally while running).
+   - **Arduino Mega (`MOTOR_CMD_TIMEOUT_MS = 1000UL`):** `MegaLink` sends drive keepalives every `200 ms`; if the UNO Q freezes, crashes, or disconnects mid-move, the Mega stops both track motors within `1.0 s` and reports `ERR: Motor watchdog timeout - motors stopped`.
+3. **Arm MCU watchdog (`ARM_CMD_TIMEOUT_MS = 2000 ms`):** `sketch/arm_control.cpp` halts all 4 steppers if Python stops refreshing an active move for 2 seconds.
