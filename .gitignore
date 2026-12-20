@@ -5,3 +5,11 @@
 __pycache__/
 *.py[cod]
 *.pyc
+
+# Build artifacts
+/build/
+/install/
+/log/
+/python/build/
+/python/install/
+/python/log/
